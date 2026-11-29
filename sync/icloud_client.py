@@ -14,8 +14,8 @@ from email.message import Message
 from pathlib import Path
 
 from .config import get_icloud_account
-from .email_parser import ParsedEmailEvent, parse_order_email
-from .gmail_client import _open_cache
+from .email_parser import ParsedEmailEvent, parse_email_datetime, parse_order_email
+from .gmail_client import _open_cache, get_sync_lookback_days, record_sync_watermark
 
 ICLOUD_KEYCHAIN_SERVICE = "order-tracker-icloud"
 IMAP_HOST = "imap.mail.me.com"
@@ -152,6 +152,7 @@ def fetch_icloud_events(
     account: str | None = None,
     days: int = 183,
     cache_path: Path = Path("data/email_cache.sqlite"),
+    full: bool = False,
 ) -> list[ParsedEmailEvent]:
     """Fetch and parse order/shipping emails from iCloud Mail via IMAP."""
     account = (account or get_icloud_account()).strip()
@@ -164,127 +165,128 @@ def fetch_icloud_events(
         )
         return []
 
-    since_str = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
     conn = _open_cache(cache_path)
     events: list[ParsedEmailEvent] = []
     seen_msg_ids: set[str] = set()
-    candidate_cache_ids: list[str] = []
+    cutoff_dt = datetime.now(timezone.utc) - timedelta(days=days)
 
-    imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
     try:
-        imap.login(account, password)
-        for mailbox in _discover_mailboxes(imap):
-            sel_status, _ = imap.select(f'"{mailbox}"', readonly=True)
-            if sel_status != "OK":
-                continue
-            srch_status, data = imap.uid("search", None, "SINCE", since_str)
-            if srch_status != "OK" or not data or not data[0]:
-                continue
-            uids = data[0].split()
-            candidate_uids: list[str] = []
+        lookback_days, is_full = get_sync_lookback_days(conn, account, max_days=days, full=full)
+        print(f"[icloud] {account}: {'full' if is_full else 'delta'} sync ({lookback_days}d window)")
+        since_str = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
 
-            # Fetch headers only (BODY.PEEK leaves emails unread)
-            for i in range(0, len(uids), 100):
-                batch = b",".join(uids[i : i + 100])
-                f_status, f_data = imap.uid(
-                    "fetch",
-                    batch,
-                    "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
-                )
-                if f_status != "OK" or not f_data:
-                    continue
-                for item in f_data:
-                    if not isinstance(item, tuple):
-                        continue
-                    meta_line = item[0].decode("ascii", errors="ignore")
-                    uid_m = re.search(r"UID\s+(\d+)", meta_line)
-                    if not uid_m:
-                        continue
-                    hdr_msg = email.message_from_bytes(item[1])
-                    subj = _decode_mime_header(hdr_msg.get("Subject"))
-                    if SUBJECT_FILTER_RE.search(subj):
-                        candidate_uids.append(uid_m.group(1))
-
-            if not candidate_uids:
-                continue
-
-            mbox_cache_ids = [f"{mailbox}:{u}" for u in candidate_uids]
-            candidate_cache_ids.extend(mbox_cache_ids)
-
-            cached_set: set[str] = set()
-            for i in range(0, len(mbox_cache_ids), 200):
-                chunk = mbox_cache_ids[i : i + 200]
-                ph = ",".join("?" for _ in chunk)
-                rows = conn.execute(
-                    f"SELECT message_id FROM cached_emails WHERE account = ? AND message_id IN ({ph})",
-                    (account, *chunk),
-                ).fetchall()
-                cached_set.update(r[0] for r in rows)
-
-            missing_uids = [u for u in candidate_uids if f"{mailbox}:{u}" not in cached_set]
-            for i in range(0, len(missing_uids), 25):
-                batch = ",".join(missing_uids[i : i + 25]).encode("ascii")
-                f_status, f_data = imap.uid("fetch", batch, "(BODY.PEEK[])")
-                if f_status != "OK" or not f_data:
-                    continue
-                for item in f_data:
-                    if not isinstance(item, tuple):
-                        continue
-                    meta_line = item[0].decode("ascii", errors="ignore")
-                    uid_m = re.search(r"UID\s+(\d+)", meta_line)
-                    uid_str = uid_m.group(1) if uid_m else "0"
-                    cache_id = f"{mailbox}:{uid_str}"
-                    msg = email.message_from_bytes(item[1])
-                    msg_id = (msg.get("Message-ID") or cache_id).strip()
-                    plain_b, html_b = _extract_email_bodies(msg)
-                    _cache_icloud_message(
-                        conn,
-                        account=account,
-                        cache_id=cache_id,
-                        msg_id=msg_id,
-                        from_h=_decode_mime_header(msg.get("From")),
-                        subj=_decode_mime_header(msg.get("Subject")),
-                        date_h=msg.get("Date") or "",
-                        plain_b=plain_b,
-                        html_b=html_b,
-                    )
-                conn.commit()
-    finally:
+        imap = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
         try:
-            imap.logout()
-        except Exception:
-            pass
-
-    try:
-        unique_cache_ids = list(dict.fromkeys(candidate_cache_ids))
-        for i in range(0, len(unique_cache_ids), 200):
-            chunk = unique_cache_ids[i : i + 200]
-            ph = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"""
-                SELECT message_id, thread_id, from_header, subject, date_header, plain_body, html_body
-                FROM cached_emails
-                WHERE account = ? AND message_id IN ({ph})
-                """,
-                (account, *chunk),
-            ).fetchall()
-            for cache_id, real_msg_id, from_h, subj, date_h, plain_b, html_b in rows:
-                dedup_id = real_msg_id or cache_id
-                if dedup_id in seen_msg_ids:
+            imap.login(account, password)
+            for mailbox in _discover_mailboxes(imap):
+                sel_status, _ = imap.select(f'"{mailbox}"', readonly=True)
+                if sel_status != "OK":
                     continue
-                seen_msg_ids.add(dedup_id)
-                ev = parse_order_email(
-                    account=account,
-                    message_id=dedup_id,
-                    thread_id=dedup_id,
-                    from_header=from_h,
-                    subject=subj,
-                    date_header=date_h,
-                    plain_body=plain_b,
-                    html_body=html_b,
-                )
-                if ev is not None:
-                    events.append(ev)
+                srch_status, data = imap.uid("search", None, "SINCE", since_str)
+                if srch_status != "OK" or not data or not data[0]:
+                    continue
+                uids = data[0].split()
+                candidate_uids: list[str] = []
+
+                # Fetch headers only (BODY.PEEK leaves emails unread)
+                for i in range(0, len(uids), 100):
+                    batch = b",".join(uids[i : i + 100])
+                    f_status, f_data = imap.uid(
+                        "fetch",
+                        batch,
+                        "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
+                    )
+                    if f_status != "OK" or not f_data:
+                        continue
+                    for item in f_data:
+                        if not isinstance(item, tuple):
+                            continue
+                        meta_line = item[0].decode("ascii", errors="ignore")
+                        uid_m = re.search(r"UID\s+(\d+)", meta_line)
+                        if not uid_m:
+                            continue
+                        hdr_msg = email.message_from_bytes(item[1])
+                        subj = _decode_mime_header(hdr_msg.get("Subject"))
+                        if SUBJECT_FILTER_RE.search(subj):
+                            candidate_uids.append(uid_m.group(1))
+
+                if not candidate_uids:
+                    continue
+
+                mbox_cache_ids = [f"{mailbox}:{u}" for u in candidate_uids]
+                cached_set: set[str] = set()
+                for i in range(0, len(mbox_cache_ids), 200):
+                    chunk = mbox_cache_ids[i : i + 200]
+                    ph = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT message_id FROM cached_emails WHERE account = ? AND message_id IN ({ph})",
+                        (account, *chunk),
+                    ).fetchall()
+                    cached_set.update(r[0] for r in rows)
+
+                missing_uids = [u for u in candidate_uids if f"{mailbox}:{u}" not in cached_set]
+                for i in range(0, len(missing_uids), 25):
+                    batch = ",".join(missing_uids[i : i + 25]).encode("ascii")
+                    f_status, f_data = imap.uid("fetch", batch, "(BODY.PEEK[])")
+                    if f_status != "OK" or not f_data:
+                        continue
+                    for item in f_data:
+                        if not isinstance(item, tuple):
+                            continue
+                        meta_line = item[0].decode("ascii", errors="ignore")
+                        uid_m = re.search(r"UID\s+(\d+)", meta_line)
+                        uid_str = uid_m.group(1) if uid_m else "0"
+                        cache_id = f"{mailbox}:{uid_str}"
+                        msg = email.message_from_bytes(item[1])
+                        msg_id = (msg.get("Message-ID") or cache_id).strip()
+                        plain_b, html_b = _extract_email_bodies(msg)
+                        _cache_icloud_message(
+                            conn,
+                            account=account,
+                            cache_id=cache_id,
+                            msg_id=msg_id,
+                            from_h=_decode_mime_header(msg.get("From")),
+                            subj=_decode_mime_header(msg.get("Subject")),
+                            date_h=msg.get("Date") or "",
+                            plain_b=plain_b,
+                            html_b=html_b,
+                        )
+                    conn.commit()
+        finally:
+            try:
+                imap.logout()
+            except Exception:
+                pass
+
+        record_sync_watermark(conn, account, full=is_full)
+
+        rows = conn.execute(
+            """
+            SELECT message_id, thread_id, from_header, subject, date_header, plain_body, html_body
+            FROM cached_emails
+            WHERE account = ?
+            """,
+            (account,),
+        ).fetchall()
+        for cache_id, real_msg_id, from_h, subj, date_h, plain_b, html_b in rows:
+            if parse_email_datetime(date_h) < cutoff_dt:
+                continue
+            dedup_id = real_msg_id or cache_id
+            if dedup_id in seen_msg_ids:
+                continue
+            seen_msg_ids.add(dedup_id)
+            ev = parse_order_email(
+                account=account,
+                message_id=dedup_id,
+                thread_id=dedup_id,
+                from_header=from_h,
+                subject=subj,
+                date_header=date_h,
+                plain_body=plain_b,
+                html_body=html_b,
+            )
+            if ev is not None:
+                events.append(ev)
     finally:
         conn.close()
 

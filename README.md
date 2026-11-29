@@ -121,8 +121,11 @@ security add-generic-password -U -s order-tracker-cf-access-secret -a order-trac
 ### 5. Run Sync & Open on iPhone
 
 ```bash
-# Sync all configured accounts and push sanitized orders to Cloudflare D1
+# Sync new emails (incremental delta sync by default) and push changes to Cloudflare D1
 python3 -m sync.sync_orders --accounts all --push --summary
+
+# Force a full 6-month rescan and full D1 sync
+python3 -m sync.sync_orders --accounts all --full --push
 
 # Preview locally at http://127.0.0.1:8787
 python3 -m sync.local_server

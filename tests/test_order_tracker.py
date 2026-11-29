@@ -14,9 +14,10 @@ from pathlib import Path
 import base64
 from sync.config import get_all_user_emails, get_gmail_accounts, get_icloud_account, get_ui_accounts
 from sync.email_parser import build_canonical_tracking_url, html_to_text_and_links, parse_order_email, sanitize_privacy
+from sync.gmail_client import _open_cache, get_sync_lookback_days, record_sync_watermark
 from sync.local_server import load_worker_assets, make_handler
 from sync.order_merger import merge_events
-from sync.storage import init_db, patch_order, query_orders, upsert_orders
+from sync.storage import diff_changed_orders, init_db, patch_order, query_orders, upsert_orders
 from sync.sync_orders import load_local_orders
 
 
@@ -1026,6 +1027,76 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(xb["tracking_number"], "RELR4GJ3CGPF")
         self.assertEqual(xb["status"], "delivered")
         self.assertEqual(xb["order_number"], "26675")
+
+    def test_delta_sync_watermarks_and_changed_order_diff(self) -> None:
+        cache_path = Path(self.tmp.name) / "cache.sqlite"
+        cache_conn = _open_cache(cache_path)
+        try:
+            ref_now = datetime(2026, 11, 29, 20, 0, tzinfo=timezone.utc)
+            self.assertEqual(get_sync_lookback_days(cache_conn, "alice@example.com", max_days=183, now_dt=ref_now), (183, True))
+
+            # Fallback to MAX(cached_emails.fetched_at) when sync_watermarks has no row yet
+            cache_conn.execute(
+                """
+                INSERT INTO cached_emails (
+                    account, message_id, thread_id, from_header, subject, date_header,
+                    internal_ms, plain_body, html_body, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "alice@example.com",
+                    "m1",
+                    "t1",
+                    "Shop <orders@shop.com>",
+                    "Order #1",
+                    "Sun, 29 Nov 2026 15:00:00 +0000",
+                    "",
+                    "",
+                    "",
+                    (ref_now - timedelta(hours=3)).isoformat(),
+                ),
+            )
+            cache_conn.commit()
+            self.assertEqual(get_sync_lookback_days(cache_conn, "alice@example.com", max_days=183, now_dt=ref_now), (2, False))
+
+            # Explicit watermark 10 days old -> 10 + 2 overlap days, unless full=True
+            record_sync_watermark(cache_conn, "alice@example.com", full=False, now_dt=ref_now - timedelta(days=10))
+            self.assertEqual(get_sync_lookback_days(cache_conn, "alice@example.com", max_days=183, now_dt=ref_now), (12, False))
+            self.assertEqual(get_sync_lookback_days(cache_conn, "alice@example.com", max_days=183, full=True, now_dt=ref_now), (183, True))
+        finally:
+            cache_conn.close()
+
+        base_order = {
+            "id": "ord-diff-1",
+            "account": "alice@example.com",
+            "retailer": "Apple",
+            "order_number": "W100",
+            "title": "USB-C Cable",
+            "status": "ordered",
+            "carrier": None,
+            "tracking_number": None,
+            "tracking_url": None,
+            "order_date": "2026-11-28",
+            "last_update_date": "2026-11-28T10:00:00Z",
+            "estimated_delivery": None,
+            "delivered_date": None,
+            "total_amount": "£19.00",
+            "image_url": None,
+            "items_json": json.dumps([{"name": "USB-C Cable", "qty": 1, "variant": None, "price": "£19.00", "image_url": None}]),
+            "email_count": 1,
+            "last_subject": "Order confirmed",
+        }
+        self.assertEqual([o["id"] for o in diff_changed_orders(self.conn, [base_order])], ["ord-diff-1"])
+        upsert_orders(self.conn, [base_order], ["alice@example.com"], full_sync=False)
+        self.assertEqual(diff_changed_orders(self.conn, [dict(base_order)]), [])
+
+        updated_order = dict(base_order)
+        updated_order["status"] = "shipped"
+        updated_order["carrier"] = "DPD"
+        updated_order["tracking_number"] = "15509988776655"
+        new_order = dict(base_order, id="ord-diff-2", order_number="W101")
+        changed_ids = [o["id"] for o in diff_changed_orders(self.conn, [dict(base_order), updated_order, new_order])]
+        self.assertEqual(changed_ids, ["ord-diff-1", "ord-diff-2"])
 
 
 if __name__ == "__main__":

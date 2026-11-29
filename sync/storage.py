@@ -85,6 +85,71 @@ def get_counts_and_sync(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def diff_changed_orders(conn: sqlite3.Connection, orders: list[dict]) -> list[dict]:
+    """Return only orders that are new or have changed syncable fields vs local orders.db."""
+    if not orders:
+        return []
+    fields = (
+        "account",
+        "retailer",
+        "order_number",
+        "title",
+        "status",
+        "carrier",
+        "tracking_number",
+        "tracking_url",
+        "order_date",
+        "last_update_date",
+        "estimated_delivery",
+        "delivered_date",
+        "total_amount",
+        "image_url",
+        "items_json",
+        "email_count",
+        "last_subject",
+    )
+    ids = [item["id"] for item in orders if isinstance(item, dict) and item.get("id")]
+    existing_by_id: dict[str, dict[str, Any]] = {}
+    for i in range(0, len(ids), 200):
+        chunk = ids[i : i + 200]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, {', '.join(fields)} FROM orders WHERE id IN ({ph})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            existing_by_id[r["id"]] = dict(r)
+
+    changed: list[dict] = []
+    for item in orders:
+        oid = item.get("id")
+        if not oid:
+            continue
+        cur = existing_by_id.get(oid)
+        if cur is None:
+            changed.append(item)
+            continue
+
+        items_json_val = item.get("items_json")
+        if not items_json_val and isinstance(item.get("items"), list) and item["items"]:
+            items_json_val = json.dumps(item["items"], ensure_ascii=False)
+
+        is_diff = False
+        for f in fields:
+            new_val = items_json_val if f == "items_json" else item.get(f)
+            if f == "email_count":
+                new_val = int(new_val or 1)
+                old_val = int(cur.get(f) or 1)
+            else:
+                old_val = cur.get(f)
+            if new_val != old_val:
+                is_diff = True
+                break
+        if is_diff:
+            changed.append(item)
+    return changed
+
+
 def upsert_orders(
     conn: sqlite3.Connection,
     orders: list[dict],

@@ -16,6 +16,7 @@ from .order_merger import merge_events
 from .storage import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_DB_PATH,
+    diff_changed_orders,
     init_db,
     push_to_worker,
     query_orders,
@@ -142,6 +143,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Re-parse cached raw emails locally without calling Gmail or iCloud APIs",
     )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Force a full 6-month email rescan and full D1 sync instead of incremental delta sync",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Parse and merge without writing DB or pushing")
     parser.add_argument("--summary", action="store_true", help="Print a privacy-safe summary of open & past orders")
     args = parser.parse_args(argv)
@@ -172,10 +178,10 @@ def main(argv: list[str] | None = None) -> int:
         events = load_cached_events(synced_accounts, days=args.days)
     else:
         if args.accounts in ("all", "gmail") and gmail_accounts:
-            events.extend(fetch_gmail_events(gmail_accounts, days=args.days))
+            events.extend(fetch_gmail_events(gmail_accounts, days=args.days, full=args.full))
 
         if args.accounts in ("all", "icloud") and icloud_account:
-            events.extend(fetch_icloud_events(icloud_account, days=args.days))
+            events.extend(fetch_icloud_events(icloud_account, days=args.days, full=args.full))
 
     orders = merge_events(events)
     print(f"Parsed {len(events)} order/delivery emails -> {len(orders)} unique orders.")
@@ -183,17 +189,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return 0
 
-    full_sync = args.days >= 180
+    full_sync = bool(args.full or args.reparse_cache)
     conn = init_db(DEFAULT_DB_PATH)
     try:
+        changed_orders = orders if full_sync else diff_changed_orders(conn, orders)
         res = upsert_orders(conn, orders, synced_accounts, full_sync=full_sync)
         print(
             f"Saved locally to {DEFAULT_DB_PATH}: {res['upserted']} upserted "
             f"(open={res['counts']['open']}, past_2m={res['counts']['past_2m']}, past_6m={res['counts']['past_6m']})."
         )
         if args.push and not args.local_only:
-            remote_res = push_to_worker(orders, synced_accounts, config_path=DEFAULT_CONFIG_PATH, full_sync=full_sync)
-            print(f"Pushed to Cloudflare Worker: {remote_res}")
+            push_payload = orders if full_sync else changed_orders
+            mode_label = "full" if full_sync else "delta"
+            remote_res = push_to_worker(
+                push_payload,
+                synced_accounts,
+                config_path=DEFAULT_CONFIG_PATH,
+                full_sync=full_sync,
+            )
+            print(f"Pushed {len(push_payload)}/{len(orders)} orders ({mode_label}) to Cloudflare Worker: {remote_res}")
         if args.summary:
             print_summary(conn)
     finally:
