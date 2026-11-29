@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "order-tracker",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    "ALLOWED_EMAIL": "you@icloud.com",
+    "REQUIRE_ACCESS": "true",
+    "ACCOUNTS_JSON": "[]"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "order-tracker-db",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+    }
+  ]
+}

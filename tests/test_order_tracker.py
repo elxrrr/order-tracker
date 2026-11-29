@@ -1,0 +1,924 @@
+"""Unit and integration tests for Order Tracker sync engine, storage, and local API."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import HTTPServer
+from pathlib import Path
+
+import base64
+from sync.config import get_all_user_emails, get_gmail_accounts, get_icloud_account, get_ui_accounts
+from sync.email_parser import build_canonical_tracking_url, html_to_text_and_links, parse_order_email, sanitize_privacy
+from sync.local_server import load_worker_assets, make_handler
+from sync.order_merger import merge_events
+from sync.storage import init_db, patch_order, query_orders, upsert_orders
+from sync.sync_orders import load_local_orders
+
+
+class EmailParserTests(unittest.TestCase):
+    def test_rejects_noise_and_promos_and_bounces(self) -> None:
+        now_hdr = "Sat, 28 Nov 2026 12:00:00 +0000"
+        samples = [
+            ("noreply@uber.com", "Your Friday evening order with Uber Eats", "Receipt for your meal"),
+            ("mailer-daemon@googlemail.com", "Delivery Status Notification (Failure)", "Address not found"),
+            ("alice@example.com", "Order status check", "Self sent"),
+            ("promo@example-shop.com", "Black Friday: 20% off your order!", "Minimum order value £30"),
+            ("support@shop.com", "Re: Query about my order", "Please reply with details"),
+            ("custserv@example.com", "Account closure request", "We received an order or booking email for Example"),
+            ("noreply@klarna.co.uk", "Your Klarna payment update", "Merchant order reference UK12345"),
+        ]
+        for frm, subj, body in samples:
+            ev = parse_order_email(
+                account="alice@example.com",
+                message_id="m1",
+                thread_id="t1",
+                from_header=frm,
+                subject=subj,
+                date_header=now_hdr,
+                plain_body=body,
+            )
+            self.assertIsNone(ev, f"Expected noise rejection for: {frm} / {subj}")
+
+    def test_parses_html_only_confirmation_and_strips_privacy(self) -> None:
+        html_doc = """
+        <html><head><style>.x { color: red; }</style></head>
+        <body>
+          <h1>Order #AB-90123 confirmed</h1>
+          <p>Items ordered</p>
+          <p>Canvas Tote Bag - Black</p>
+          <p>Delivery address: 10 Example Road, London SW1A 1AA, +44 7700 900123</p>
+          <p>Paid with card ending in 4242. Order total: £34.50</p>
+          <a href="https://example-shop.com/orders/AB-90123">View order</a>
+        </body></html>
+        """
+        ev = parse_order_email(
+            account="alice@example.com",
+            message_id="m2",
+            thread_id="t2",
+            from_header="Example Shop <orders@example-shop.com>",
+            subject="Order #AB-90123 confirmed",
+            date_header="Thu, 26 Nov 2026 10:00:00 +0000",
+            html_body=html_doc,
+        )
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.status, "ordered")
+        self.assertEqual(ev.order_number, "AB-90123")
+        self.assertEqual(ev.total_amount, "£34.50")
+        self.assertIn("Canvas Tote Bag", ev.title)
+        self.assertNotIn("SW1A 1AA", ev.title)
+        self.assertNotIn("4242", ev.title)
+
+    def test_parses_carrier_tracking_url_and_number(self) -> None:
+        body = (
+            "Your package from Indie Store has been dispatched.\n"
+            "Track and manage package (https://track.amazon.co.uk/tracking/UK5180825395?src=email)\n"
+        )
+        ev = parse_order_email(
+            account="alice@example.com",
+            message_id="m3",
+            thread_id="t3",
+            from_header="Amazon Shipping UK <no-reply@shipping.amazon.co.uk>",
+            subject="Your package from Indie Store has shipped",
+            date_header="Fri, 27 Nov 2026 09:00:00 +0000",
+            plain_body=body,
+        )
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.status, "shipped")
+        self.assertEqual(ev.carrier, "Amazon Shipping")
+        self.assertEqual(ev.retailer, "Indie Store")
+        self.assertEqual(ev.tracking_number, "UK5180825395")
+        self.assertTrue(ev.tracking_url and ev.tracking_url.startswith("https://track.amazon.co.uk/tracking/UK5180825395"))
+
+    def test_sanitize_privacy_strips_postcode_and_phone(self) -> None:
+        cleaned = sanitize_privacy("Parcel to EC1A 1BB phone +44 7700 900999 card ending in 1234")
+        self.assertNotIn("EC1A", cleaned)
+        self.assertNotIn("900999", cleaned)
+        self.assertNotIn("1234", cleaned)
+
+
+class OrderMergerTests(unittest.TestCase):
+    def test_merges_ordered_shipped_delivered_lifecycle(self) -> None:
+        ev1 = parse_order_email(
+            account="alice@example.com",
+            message_id="e1",
+            thread_id="th1",
+            from_header="Boots <orders@care.boots.com>",
+            subject="Thanks for your Boots order! 887432844",
+            date_header="Thu, 26 Nov 2026 10:00:00 +0000",
+            plain_body="Order number: 887432844\nItems ordered\nVitamin C Serum\nTotal: £22.00",
+        )
+        ev2 = parse_order_email(
+            account="alice@example.com",
+            message_id="e2",
+            thread_id="th2",
+            from_header="Boots <orders@care.boots.com>",
+            subject="Your Boots order 887432844 has been dispatched",
+            date_header="Fri, 27 Nov 2026 11:00:00 +0000",
+            plain_body="Order number: 887432844\nTracking number: GB123456789GB\nRoyal Mail will deliver your parcel.",
+        )
+        ev3 = parse_order_email(
+            account="alice@example.com",
+            message_id="e3",
+            thread_id="th3",
+            from_header="Royal Mail <no-reply@royalmail.com>",
+            subject="Your parcel has been delivered",
+            date_header="Sat, 28 Nov 2026 14:00:00 +0000",
+            plain_body="Tracking number: GB123456789GB\nYour parcel was delivered today.",
+        )
+        assert ev1 and ev2 and ev3
+        merged = merge_events([ev3, ev1, ev2])  # out-of-order input
+        self.assertEqual(len(merged), 1)
+        order = merged[0]
+        self.assertEqual(order["retailer"], "Boots")
+        self.assertEqual(order["status"], "delivered")
+        self.assertEqual(order["order_number"], "887432844")
+        self.assertEqual(order["carrier"], "Royal Mail")
+        self.assertEqual(order["tracking_number"], "GB123456789GB")
+        self.assertEqual(order["delivered_date"], "2026-11-28")
+        self.assertEqual(order["email_count"], 3)
+
+
+class StorageAndServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "orders.db"
+        self.conn = init_db(self.db_path)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def test_past_two_month_filter_and_manual_override_persistence(self) -> None:
+        today = datetime.now(timezone.utc).date()
+        recent_past = (today - timedelta(days=20)).isoformat()
+        older_past = (today - timedelta(days=110)).isoformat()
+        open_date = (today - timedelta(days=3)).isoformat()
+
+        sample_orders = [
+            {
+                "id": "ord-open",
+                "account": "alice@example.com",
+                "retailer": "Aab",
+                "order_number": "UK100",
+                "title": "Linen Jacket",
+                "status": "shipped",
+                "carrier": "Royal Mail",
+                "tracking_number": "RM11111111GB",
+                "tracking_url": "https://www.royalmail.com/track-your-item",
+                "order_date": open_date,
+                "last_update_date": f"{open_date}T10:00:00Z",
+                "estimated_delivery": "Tomorrow",
+                "delivered_date": None,
+                "total_amount": "£65.00",
+                "email_count": 2,
+                "last_subject": "Order UK100 shipped",
+            },
+            {
+                "id": "ord-recent-past",
+                "account": "shopper@example.com",
+                "retailer": "Urban Outfitters",
+                "order_number": "TP200",
+                "title": "Ceramic Mug",
+                "status": "delivered",
+                "carrier": "Evri",
+                "tracking_number": None,
+                "tracking_url": None,
+                "order_date": recent_past,
+                "last_update_date": f"{recent_past}T15:00:00Z",
+                "estimated_delivery": None,
+                "delivered_date": recent_past,
+                "total_amount": "£18.00",
+                "email_count": 2,
+                "last_subject": "Delivered",
+            },
+            {
+                "id": "ord-older-past",
+                "account": "alice@icloud.example",
+                "retailer": "Apple",
+                "order_number": "W300",
+                "title": "USB-C Cable",
+                "status": "delivered",
+                "carrier": "DHL",
+                "tracking_number": None,
+                "tracking_url": None,
+                "order_date": older_past,
+                "last_update_date": f"{older_past}T12:00:00Z",
+                "estimated_delivery": None,
+                "delivered_date": older_past,
+                "total_amount": "£19.00",
+                "email_count": 1,
+                "last_subject": "Delivered",
+            },
+        ]
+        upsert_orders(self.conn, sample_orders, ["alice@example.com"])
+
+        open_q = query_orders(self.conn, view="open")
+        self.assertEqual([o["id"] for o in open_q["orders"]], ["ord-open"])
+        self.assertEqual(open_q["counts"], {"open": 1, "past_2m": 1, "past_6m": 2, "archived": 0})
+
+        past_2m = query_orders(self.conn, view="past", include_older=False)
+        self.assertEqual([o["id"] for o in past_2m["orders"]], ["ord-recent-past"])
+
+        past_6m = query_orders(self.conn, view="past", include_older=True)
+        self.assertEqual([o["id"] for o in past_6m["orders"]], ["ord-recent-past", "ord-older-past"])
+
+        # Mark open order delivered + add note, then re-sync and confirm overrides survive
+        patch_order(self.conn, "ord-open", {"manual_status": "delivered", "note": "Left by side gate"})
+        upsert_orders(self.conn, sample_orders, ["alice@example.com"])
+        after_resync = query_orders(self.conn, view="past", include_older=False)
+        ids = {o["id"]: o for o in after_resync["orders"]}
+        self.assertIn("ord-open", ids)
+        self.assertEqual(ids["ord-open"]["manual_status"], "delivered")
+        self.assertEqual(ids["ord-open"]["note"], "Left by side gate")
+
+    def test_worker_assets_and_local_http_endpoints(self) -> None:
+        assets = load_worker_assets()
+        html = str(assets["html"])
+        for marker in (
+            "Order Tracker",
+            "black-translucent",
+            "order_tracker_theme",
+            "data-theme",
+            "tabbar",
+            "detailSheet",
+            "appearanceSheet",
+        ):
+            self.assertIn(marker, html)
+        self.assertTrue(assets["icon_png"].startswith(b"\x89PNG\r\n\x1a\n"))
+        manifest = json.loads(assets["manifest"])
+        self.assertEqual(manifest["short_name"], "Orders")
+
+        upsert_orders(
+            self.conn,
+            [
+                {
+                    "id": "ord-http-1",
+                    "account": "alice@example.com",
+                    "retailer": "Boots",
+                    "order_number": "887432844",
+                    "title": "Skincare Set",
+                    "status": "ordered",
+                    "carrier": None,
+                    "tracking_number": None,
+                    "tracking_url": None,
+                    "order_date": datetime.now(timezone.utc).date().isoformat(),
+                    "last_update_date": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "estimated_delivery": None,
+                    "delivered_date": None,
+                    "total_amount": "£25.00",
+                    "email_count": 1,
+                    "last_subject": "Thanks for your Boots order! 887432844",
+                }
+            ],
+            ["alice@example.com"],
+        )
+
+        server = HTTPServer(("127.0.0.1", 0), make_handler(self.db_path))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/orders?view=open") as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(data["orders"]), 1)
+                self.assertEqual(data["orders"][0]["retailer"], "Boots")
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/icon-180.png") as resp:
+                self.assertTrue(resp.read().startswith(b"\x89PNG"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_evri_awstrack_merges_full_lifecycle(self) -> None:
+        html_tpl = '<a href="https://tkqe7ybl.r.eu-west-1.awstrack.me/L0/https:%2F%2Fwww.evri.com%2Ftrack%2Fparcel%2FT0047A0759080070%2Fdetails/1/abc">Track your parcel</a>'
+        events = [
+            parse_order_email(
+                account="alice@example.com",
+                message_id="ev1",
+                thread_id="ev1",
+                from_header="Evri <do-not-reply@evri.com>",
+                subject="We're expecting your FRASERS parcel",
+                date_header="Mon, 23 Nov 2026 08:00:00 +0000",
+                html_body=html_tpl,
+            ),
+            parse_order_email(
+                account="alice@example.com",
+                message_id="ev2",
+                thread_id="ev2",
+                from_header="Evri <do-not-reply@evri.com>",
+                subject="We've got your FRASERS parcel",
+                date_header="Mon, 23 Nov 2026 18:00:00 +0000",
+                html_body=html_tpl,
+            ),
+            parse_order_email(
+                account="alice@example.com",
+                message_id="ev3",
+                thread_id="ev3",
+                from_header="Evri <do-not-reply@evri.com>",
+                subject="Your FRASERS parcel is out for delivery",
+                date_header="Tue, 24 Nov 2026 07:30:00 +0000",
+                html_body=html_tpl,
+            ),
+            parse_order_email(
+                account="alice@example.com",
+                message_id="ev4",
+                thread_id="ev4",
+                from_header="Evri <do-not-reply@evri.com>",
+                subject="We've delivered your FRASERS parcel",
+                date_header="Tue, 24 Nov 2026 09:40:00 +0000",
+                html_body=html_tpl,
+            ),
+        ]
+        self.assertTrue(all(events))
+        merged = merge_events([e for e in events if e is not None])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["status"], "delivered")
+        self.assertEqual(merged[0]["tracking_number"], "T0047A0759080070")
+        self.assertEqual(merged[0]["retailer"], "FRASERS")
+        self.assertEqual(merged[0]["email_count"], 4)
+
+    def test_carrier_patterns_subject_priority_and_junk_filtering(self) -> None:
+        # DPD spaced parcel number + subject-first status ("We're expecting..." overrides "out for delivery" in body)
+        dpd_ev = parse_order_email(
+            account="alice@example.com",
+            message_id="d1",
+            thread_id="d1",
+            from_header="DPD <noreply@dpd.co.uk>",
+            subject="We're expecting your OLAPLEX parcel",
+            date_header="Wed, 25 Nov 2026 10:00:00 +0000",
+            plain_body="We'll be in touch when it's out for delivery.\nYour parcel: 1550 5382 568 279",
+        )
+        assert dpd_ev is not None
+        self.assertEqual(dpd_ev.status, "shipped")
+        self.assertEqual(dpd_ev.tracking_number, "15505382568279")
+
+        # Royal Mail ryml.me link
+        rm_ev = parse_order_email(
+            account="alice@example.com",
+            message_id="r1",
+            thread_id="r1",
+            from_header="Royal Mail <no-reply@royalmail.com>",
+            subject="Your parcel has been delivered",
+            date_header="Sat, 28 Nov 2026 14:55:00 +0000",
+            html_body='<a href="https://ryml.me/?YD037423166GB&G6nhRz6CToM">Track Parcel</a>',
+        )
+        assert rm_ev is not None
+        self.assertEqual(rm_ev.tracking_number, "YD037423166GB")
+        self.assertEqual(rm_ev.status, "delivered")
+
+        # DHL Shipment number + Relay Tracking no
+        dhl_ev = parse_order_email(
+            account="shopper@example.com",
+            message_id="dh1",
+            thread_id="dh1",
+            from_header="DHL <no-reply@dhlecommerce.co.uk>",
+            subject="DHL eCommerce UK has delivered your Stanley 1913 parcel",
+            date_header="Wed, 04 Nov 2026 11:08:00 +0000",
+            plain_body="Shipment number: 60120265899518\nYour parcel has been delivered.",
+        )
+        assert dhl_ev is not None
+        self.assertEqual(dhl_ev.tracking_number, "60120265899518")
+        self.assertEqual(dhl_ev.carrier, "DHL")
+
+        rel_ev = parse_order_email(
+            account="shopper@example.com",
+            message_id="rel1",
+            thread_id="rel1",
+            from_header="Relay <notifications@relaytech.co>",
+            subject="Your parcel is scheduled for delivery today",
+            date_header="Thu, 05 Nov 2026 08:00:00 +0000",
+            plain_body="*Tracking no:* RELR4GJ3CGPF\nYour order is on its way.",
+        )
+        assert rel_ev is not None
+        self.assertEqual(rel_ev.tracking_number, "RELR4GJ3CGPF")
+        self.assertEqual(rel_ev.carrier, "Relay")
+        self.assertEqual(rel_ev.status, "out_for_delivery")
+
+        # Otrium return + MUJI is Shipped + order number without # + junk titles rejected
+        ret_ev = parse_order_email(
+            account="alice@example.com",
+            message_id="ot1",
+            thread_id="ot1",
+            from_header="Otrium <noreply@otrium.com>",
+            subject="Your return is on its way to us",
+            date_header="Wed, 04 Nov 2026 12:00:00 +0000",
+            plain_body="Thanks, your return parcel is on its way.",
+        )
+        assert ret_ev is not None
+        self.assertEqual(ret_ev.status, "returned")
+
+        muji_ev = parse_order_email(
+            account="shopper@example.com",
+            message_id="mj1",
+            thread_id="mj1",
+            from_header="MUJI UK - Ryohin Keikaku Europe Ltd <orders@muji.eu>",
+            subject="MUJI UK - Ryohin Keikaku Europe Ltd Online Order Number (30094238) is Shipped",
+            date_header="Mon, 02 Nov 2026 12:00:00 +0000",
+            plain_body="Your order is shipped.",
+        )
+        assert muji_ev is not None
+        self.assertEqual(muji_ev.status, "shipped")
+        self.assertEqual(muji_ev.order_number, "30094238")
+        self.assertEqual(muji_ev.retailer, "MUJI")
+
+        lf_ev = parse_order_email(
+            account="alice@example.com",
+            message_id="lf1",
+            thread_id="lf1",
+            from_header="LOOKFANTASTIC <orders@lookfantastic.com>",
+            subject="Your order has been delivered",
+            date_header="Wed, 21 Oct 2026 12:00:00 +0000",
+            plain_body="Order summary\n-------------\n£65.00\nOrder Date:\n<https://example.com>\nYour LOOKFANTASTIC order 790983398 has been delivered.",
+        )
+        assert lf_ev is not None
+        self.assertEqual(lf_ev.order_number, "790983398")
+        self.assertFalse(lf_ev.title.startswith(("---", "£65", "Order Date", "<https")))
+
+        # Noise exclusions
+        for frm, subj in [
+            ("orders@dominos.co.uk", "Order Confirmation"),
+            ("receipts@wifionboard.com", "Here's Your Wi-Fi Onboard Receipt"),
+            ("orders@asos.com", "How was your order? Let us know"),
+            ("hello@herahrt.com", "A $65 coupon for your order #12998"),
+            ("support@gotogate.com", "Chat Response for Order"),
+        ]:
+            self.assertIsNone(
+                parse_order_email(
+                    account="alice@example.com",
+                    message_id="n1",
+                    thread_id="n1",
+                    from_header=frm,
+                    subject=subj,
+                    date_header="Sat, 28 Nov 2026 12:00:00 +0000",
+                    plain_body="Order details",
+                )
+            )
+
+        as_ev = parse_order_email(
+            account="alice@icloud.example",
+            message_id="as1",
+            thread_id="as1",
+            from_header="AllSaints <orders@allsaints.com>",
+            subject="Your AllSaints order confirmation",
+            date_header="Sat, 28 Nov 2026 12:00:00 +0000",
+            plain_body="Order number: 1002722902Order\nOrder summary\nOrder Total\n£120.00",
+        )
+        assert as_ev is not None
+        self.assertEqual(as_ev.order_number, "1002722902")
+        self.assertNotEqual(as_ev.title, "Order Total")
+
+    def test_stale_completion_and_full_sync_pruning(self) -> None:
+        ref_now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        ev_ofd_old = parse_order_email(
+            account="alice@example.com",
+            message_id="old1",
+            thread_id="old1",
+            from_header="Marks and Spencer Service <orders@marksandspencer.com>",
+            subject="Your order is ready to collect",
+            date_header="Thu, 30 Jul 2026 10:00:00 +0000",
+            plain_body="Order number: 301-0065949-5186832",
+        )
+        ev_ship_old = parse_order_email(
+            account="alice@example.com",
+            message_id="old2",
+            thread_id="old2",
+            from_header="Boots <orders@care.boots.com>",
+            subject="Your order has been dispatched",
+            date_header="Wed, 01 Jul 2026 10:00:00 +0000",
+            plain_body="Order number: 800000001",
+        )
+        assert ev_ofd_old and ev_ship_old
+        merged = merge_events([ev_ofd_old, ev_ship_old], now_dt=ref_now)
+        self.assertTrue(all(m["status"] == "delivered" for m in merged))
+
+        # Verify full_sync pruning removes untouched stale rows while keeping manually edited rows
+        stale_row = {
+            "id": "stale-1",
+            "account": "alice@example.com",
+            "retailer": "OldStore",
+            "order_number": "1",
+            "title": "Old",
+            "status": "ordered",
+            "order_date": "2026-11-01",
+            "last_update_date": "2026-11-01T10:00:00Z",
+        }
+        edited_row = {
+            "id": "edited-1",
+            "account": "alice@example.com",
+            "retailer": "EditedStore",
+            "order_number": "2",
+            "title": "Edited",
+            "status": "ordered",
+            "order_date": "2026-11-01",
+            "last_update_date": "2026-11-01T10:00:00Z",
+        }
+        upsert_orders(self.conn, [stale_row, edited_row], ["alice@example.com"], full_sync=False)
+        patch_order(self.conn, "edited-1", {"manual_status": "delivered"})
+        upsert_orders(self.conn, [], ["alice@example.com"], full_sync=True)
+        remaining = [r[0] for r in self.conn.execute("SELECT id FROM orders").fetchall()]
+        self.assertEqual(remaining, ["edited-1"])
+
+    def test_load_local_orders_filters_by_account(self) -> None:
+        rows = [
+            {
+                "id": "g-1",
+                "account": "alice@example.com",
+                "retailer": "Amazon",
+                "order_number": "111",
+                "title": "Gmail Item",
+                "status": "shipped",
+                "order_date": "2026-11-20",
+                "last_update_date": "2026-11-21T10:00:00Z",
+            },
+            {
+                "id": "i-1",
+                "account": "alice@icloud.example",
+                "retailer": "Apple",
+                "order_number": "W999",
+                "title": "iCloud Item",
+                "status": "ordered",
+                "order_date": "2026-11-22",
+                "last_update_date": "2026-11-22T12:00:00Z",
+            },
+        ]
+        upsert_orders(self.conn, rows, ["alice@example.com", "alice@icloud.example"], full_sync=False)
+        loaded = load_local_orders(self.conn, ["alice@icloud.example"])
+        self.assertEqual([r["id"] for r in loaded], ["i-1"])
+        self.assertEqual(loaded[0]["retailer"], "Apple")
+        self.assertEqual(loaded[0]["title"], "iCloud Item")
+        self.assertEqual(load_local_orders(self.conn, []), [])
+
+    def test_html_item_and_image_extraction_filters_noise(self) -> None:
+        html_doc = """
+        <html><body>
+          <img src="https://cdn.example.com/logo.png" alt="Shop Logo" width="180">
+          <img src="https://api.parcellab.com/tracking-image?trackingNo=T00123&zip=BL2%203FP" alt="Tracking" width="200">
+          <img src="https://trk.example.com/pixel?open=1" width="1" height="1">
+          <table>
+            <tr>
+              <td><img src="https://cdn.shopify.com/s/files/1/demo/item1.jpg" width="80" height="80"></td>
+              <td><p>Graphic Knit Jumper</p><p>Size: M</p><p>Qty: 2</p><p>£45.00</p></td>
+            </tr>
+            <tr>
+              <td><img src="http://images.allsaints.com/products/1/belt.jpg" width="100" height="125"></td>
+              <td><p>Leather Belt</p><p>Size: XS</p><p>£32.20</p></td>
+            </tr>
+          </table>
+          <p>Subtotal</p><p>£122.20</p>
+          <p>Personalized Picks</p>
+          <img src="https://cdn.example.com/upsell.jpg" alt="Upsell Jacket" width="180">
+          <p>Upsell Jacket</p><p>£99.00</p>
+        </body></html>
+        """
+        ev = parse_order_email(
+            account="alice@example.com",
+            message_id="html-items-1",
+            thread_id="html-items-1",
+            from_header="Demo Shop <orders@demoshop.com>",
+            subject="Order #DS-9001 confirmed",
+            date_header="Sat, 28 Nov 2026 10:00:00 +0000",
+            plain_body="View order in browser",
+            html_body=html_doc,
+        )
+        self.assertIsNotNone(ev)
+        self.assertEqual(len(ev.items), 2)
+        self.assertEqual(ev.items[0]["name"], "Graphic Knit Jumper")
+        self.assertEqual(ev.items[0]["qty"], 2)
+        self.assertEqual(ev.items[0]["variant"], "Size: M")
+        self.assertEqual(ev.items[0]["price"], "£45.00")
+        self.assertEqual(ev.items[0]["image_url"], "https://cdn.shopify.com/s/files/1/demo/item1.jpg")
+        self.assertEqual(ev.items[1]["image_url"], "https://images.allsaints.com/products/1/belt.jpg")
+        self.assertEqual(ev.image_url, "https://cdn.shopify.com/s/files/1/demo/item1.jpg")
+        self.assertIn("Graphic Knit Jumper", ev.title)
+        self.assertIn("(+1 more)", ev.title)
+
+    def test_plain_stub_uses_richer_html_text_and_bridge_merges_3pl(self) -> None:
+        ev_confirm = parse_order_email(
+            account="alice@example.com",
+            message_id="ox-1",
+            thread_id="ox-1",
+            from_header="Example Pharmacy <info@oxfordonlinepharmacy.co.uk>",
+            subject="Confirmation: your order has been received!",
+            date_header="Thu, 26 Nov 2026 19:00:00 +0000",
+            plain_body="Please enable HTML to view this message.",
+            html_body="""
+            <html><body>
+              <p>Order Reference Number: 1557516</p>
+              <p>Order Details</p>
+              <div>1</div><div>Vitamin D3 Capsules</div><div>£24.99</div>
+              <p>Subtotal</p><p>£24.99</p>
+            </body></html>
+            """,
+        )
+        ev_dispatch = parse_order_email(
+            account="alice@example.com",
+            message_id="ox-2",
+            thread_id="ox-2",
+            from_header="Example Pharmacy <info@oxfordonlinepharmacy.co.uk>",
+            subject="Your order is on the way!",
+            date_header="Fri, 27 Nov 2026 15:00:00 +0000",
+            plain_body="Please view in HTML",
+            html_body="""
+            <html><body>
+              <p>Your order, (reference number 1557516), has been collected by Royal Mail and is on its way to you.</p>
+              <p>The Royal Mail tracking ID is KT022720256GB.</p>
+            </body></html>
+            """,
+        )
+        ev_3pl = parse_order_email(
+            account="alice@example.com",
+            message_id="ox-3",
+            thread_id="ox-3",
+            from_header="Royal Mail <no-reply@royalmail.com>",
+            subject="Your parcel from Frosts Group is on its way",
+            date_header="Sat, 28 Nov 2026 09:00:00 +0000",
+            plain_body="Tracking number: KT022720256GB",
+            html_body="",
+        )
+        self.assertIsNotNone(ev_confirm)
+        self.assertEqual(ev_confirm.order_number, "1557516")
+        self.assertEqual([i["name"] for i in ev_confirm.items], ["Vitamin D3 Capsules"])
+        self.assertIsNotNone(ev_dispatch)
+        self.assertEqual(ev_dispatch.order_number, "1557516")
+        self.assertEqual(ev_dispatch.tracking_number, "KT022720256GB")
+        self.assertIsNotNone(ev_3pl)
+        self.assertEqual(ev_3pl.tracking_number, "KT022720256GB")
+
+        merged = merge_events([ev_confirm, ev_dispatch, ev_3pl])
+        self.assertEqual(len(merged), 1)
+        m = merged[0]
+        self.assertEqual(m["retailer"], "Oxford Online Pharmacy")
+        self.assertEqual(m["order_number"], "1557516")
+        self.assertEqual(m["tracking_number"], "KT022720256GB")
+        self.assertEqual(m["carrier"], "Royal Mail")
+        self.assertEqual(m["title"], "Vitamin D3 Capsules")
+        self.assertEqual(m["email_count"], 3)
+
+    def test_carrier_retailer_patterns_and_worker_ui_markers(self) -> None:
+        ev_rm = parse_order_email(
+            account="alice@example.com",
+            message_id="rm-1",
+            thread_id="rm-1",
+            from_header="Royal Mail <no-reply@royalmail.com>",
+            subject="Your parcel from PANDORA is due to be delivered today",
+            date_header="Wed, 04 Nov 2026 08:00:00 +0000",
+            plain_body="Tracking number: FA823761228GB",
+            html_body="",
+        )
+        ev_dhl = parse_order_email(
+            account="shopper@example.com",
+            message_id="dhl-1",
+            thread_id="dhl-1",
+            from_header="DHL eCommerce UK <noreply@dhl.co.uk>",
+            subject="DHL eCommerce UK has delivered your PMI WW BRANDS UK LIMITED parcel",
+            date_header="Thu, 05 Nov 2026 11:08:00 +0000",
+            plain_body="Shipment number: 60120265899518",
+            html_body="",
+        )
+        self.assertIsNotNone(ev_rm)
+        self.assertEqual(ev_rm.retailer, "PANDORA")
+        self.assertIsNotNone(ev_dhl)
+        self.assertEqual(ev_dhl.retailer, "Stanley 1913")
+
+        html = str(load_worker_assets()["html"])
+        for marker in ("item-thumb", "detail-item-row", "no-referrer"):
+            self.assertIn(marker, html)
+
+    def test_rapanui_vat_table_filters_promo_and_merges_fulfiller(self) -> None:
+        ev_receipt = parse_order_email(
+            account="alice@icloud.example",
+            message_id="rap-1",
+            thread_id="rap-1",
+            from_header="Rapanui Clothing <hello@mail.rapanuiclothing.com>",
+            subject="Order receipt",
+            date_header="Thu, 22 Oct 2026 13:45:00 +0000",
+            html_body="""
+            <html><body>
+              <p>Order 10873030</p><p>Order date 22/10/2026</p>
+              <div>Item</div><div>Price</div><div>VAT</div><div>Quantity</div><div>Total</div>
+              <div>3 Pack Leggings</div><div>(bundle)</div>
+              <div>£33.33</div><div>£6.67</div><div>0%</div><div>1</div><div>£40.00</div>
+              <div>Organic Cotton Leggings</div><div>Size: S, Colour: Black</div><div>Bundle item 1 of 3</div>
+              <div>Subtotal</div><div>£33.33</div>
+              <img src="https://images.podos.io/referral.jpg" alt="Refer a friend scheme" width="480">
+              <p>Share £10 off voucher</p><p>Get the offer</p><p>Privacy | Terms</p>
+            </body></html>
+            """,
+        )
+        ev_dispatch = parse_order_email(
+            account="alice@icloud.example",
+            message_id="rap-2",
+            thread_id="rap-2",
+            from_header="Rapanui Clothing <hello@mail.rapanuiclothing.com>",
+            subject="We've completed your order 10873030",
+            date_header="Fri, 23 Oct 2026 17:27:00 +0000",
+            html_body="<p>Order number: 10873030</p><p>It is on its way!</p>",
+        )
+        ev_ful_1 = parse_order_email(
+            account="alice@icloud.example",
+            message_id="ful-1",
+            thread_id="ful-1",
+            from_header="Evri <do-not-reply@evri.com>",
+            subject="We're expecting your Fulfiller parcel",
+            date_header="Fri, 23 Oct 2026 17:27:30 +0000",
+            plain_body="https://www.evri.com/track/parcel/H057UA0000042984/details",
+        )
+        ev_ful_2 = parse_order_email(
+            account="alice@icloud.example",
+            message_id="ful-2",
+            thread_id="ful-2",
+            from_header="Evri <do-not-reply@evri.com>",
+            subject="We've delivered your Fulfiller parcel",
+            date_header="Wed, 28 Oct 2026 10:11:00 +0000",
+            plain_body="https://www.evri.com/track/parcel/H057UA0000042984/details",
+        )
+        self.assertIsNotNone(ev_receipt)
+        self.assertEqual([i["name"] for i in ev_receipt.items], ["3 Pack Leggings"])
+        self.assertEqual(ev_receipt.items[0]["variant"], "Size: S, Colour: Black")
+        self.assertIsNone(ev_receipt.image_url)
+
+        merged = merge_events([ev_receipt, ev_dispatch, ev_ful_1, ev_ful_2])
+        self.assertEqual(len(merged), 1)
+        m = merged[0]
+        self.assertEqual(m["retailer"], "Rapanui Clothing")
+        self.assertEqual(m["status"], "delivered")
+        self.assertEqual(m["title"], "3 Pack Leggings")
+        self.assertEqual(m["tracking_number"], "H057UA0000042984")
+
+    def test_evri_business_ref_merges_with_cotton_on_delivery(self) -> None:
+        ev_biz = parse_order_email(
+            account="alice@example.com",
+            message_id="eb-1",
+            thread_id="eb-1",
+            from_header="Evri <noreply@business.evri.com>",
+            subject="Your parcel will soon be dispatched.",
+            date_header="Sun, 25 Oct 2026 18:09:00 +0000",
+            plain_body="Tracking: https://business.evri.com/tracking/86348387",
+        )
+        ev_exp = parse_order_email(
+            account="alice@example.com",
+            message_id="eb-2",
+            thread_id="eb-2",
+            from_header="Evri <do-not-reply@evri.com>",
+            subject="We're expecting your Cotton On Uk (Pty) Limited parcel",
+            date_header="Sun, 25 Oct 2026 18:11:00 +0000",
+            plain_body="https://www.evri.com/track/parcel/H0269A0018418609/details",
+        )
+        ev_del = parse_order_email(
+            account="alice@example.com",
+            message_id="eb-3",
+            thread_id="eb-3",
+            from_header="Evri <do-not-reply@evri.com>",
+            subject="We've delivered your Cotton On Uk (Pty) Limited parcel",
+            date_header="Wed, 28 Oct 2026 10:12:00 +0000",
+            plain_body="https://www.evri.com/track/parcel/H0269A0018418609/details",
+        )
+        merged = merge_events([ev_biz, ev_exp, ev_del])
+        self.assertEqual(len(merged), 1)
+        m = merged[0]
+        self.assertEqual(m["retailer"], "Cotton On")
+        self.assertEqual(m["status"], "delivered")
+        self.assertEqual(m["tracking_number"], "H0269A0018418609")
+        self.assertIn("evri.com/track/parcel/H0269A0018418609", m["tracking_url"])
+
+    def test_royal_mail_delivered_how_did_we_do_and_muji_suffix_merge(self) -> None:
+        ev_muji_1 = parse_order_email(
+            account="shopper@example.com",
+            message_id="mj-1",
+            thread_id="mj-1",
+            from_header="MUJI UK - Ryohin Keikaku Europe Ltd <online@muji.eu>",
+            subject="MUJI UK - Ryohin Keikaku Europe Ltd Online Order Number (30094238)",
+            date_header="Sun, 01 Nov 2026 18:46:00 +0000",
+            plain_body="Your order has shipped. Order Number: 30094238",
+        )
+        ev_muji_2 = parse_order_email(
+            account="shopper@example.com",
+            message_id="mj-2",
+            thread_id="mj-2",
+            from_header="MUJI <info@bigbluetracking.com>",
+            subject="Your order is on its way",
+            date_header="Tue, 03 Nov 2026 04:47:00 +0000",
+            plain_body="Order #MUJIB8C94238. Tracking number: JK975672631GB",
+        )
+        ev_rm_del = parse_order_email(
+            account="shopper@example.com",
+            message_id="mj-3",
+            thread_id="mj-3",
+            from_header="Royal Mail <no-reply@royalmail.com>",
+            subject="Your parcel from MUJI has been delivered to your Safeplace. How did we do?",
+            date_header="Tue, 03 Nov 2026 10:59:00 +0000",
+            plain_body="Tracking number: JK975672631GB",
+        )
+        self.assertIsNotNone(ev_rm_del)
+        self.assertEqual(ev_rm_del.status, "delivered")
+
+        merged = merge_events([ev_muji_1, ev_muji_2, ev_rm_del])
+        self.assertEqual(len(merged), 1)
+        m = merged[0]
+        self.assertEqual(m["retailer"], "MUJI")
+        self.assertEqual(m["status"], "delivered")
+        self.assertEqual(m["tracking_number"], "JK975672631GB")
+
+    def test_canonical_tracking_urls_and_browser_sheet_markers(self) -> None:
+        self.assertEqual(
+            build_canonical_tracking_url("Royal Mail", "ZK547519945GB", "https://www.royalmail.com/track-your-item"),
+            "https://www.royalmail.com/track-your-item#/tracking-results/ZK547519945GB",
+        )
+        self.assertEqual(
+            build_canonical_tracking_url("Evri", "T00M0A0104136389", "https://click.s.urbanoutfitters.eu/u/?qs=abc"),
+            "https://www.evri.com/track/parcel/T00M0A0104136389/details",
+        )
+        self.assertEqual(
+            build_canonical_tracking_url("DHL", "60120260887027", "http://url4908.dhlecommerce.co.uk/ls/click?upn=xyz"),
+            "https://track.dhlecommerce.co.uk/?con=60120260887027",
+        )
+        self.assertEqual(
+            build_canonical_tracking_url("DPD", "15505382568279", "https://www.dpd.co.uk/d/6dPrT46VGUDA"),
+            "https://www.dpd.co.uk/d/6dPrT46VGUDA",
+        )
+        self.assertEqual(
+            build_canonical_tracking_url("Royal Mail", "LP060261989UA", "https://ryml.me/?LP060261989UA&cxRrO9SgXgw"),
+            "https://ryml.me/?LP060261989UA&cxRrO9SgXgw",
+        )
+
+        ev_intl = parse_order_email(
+            account="alice@example.com",
+            message_id="ryml-ua",
+            thread_id="ryml-ua",
+            from_header="Etsy <transaction@etsy.com>",
+            subject="Your Etsy order shipped",
+            date_header="Wed, 05 Aug 2026 10:00:00 +0000",
+            html_body='<a href="https://ryml.me/?LP060261989UA&cxRrO9SgXgw">Track parcel</a>',
+        )
+        self.assertIsNotNone(ev_intl)
+        self.assertEqual(ev_intl.tracking_number, "LP060261989UA")
+        self.assertEqual(ev_intl.tracking_url, "https://ryml.me/?LP060261989UA&cxRrO9SgXgw")
+
+        html = str(load_worker_assets()["html"])
+        for marker in ("sheet-chrome", "sheet-scroll", "sheet-open", "100dvh", "resolveTrackingUrl", "pwa-standalone", "display-mode: standalone"):
+            self.assertIn(marker, html)
+
+
+
+    def test_config_loader_and_anti_billing_cooldown_and_leak_guard(self) -> None:
+        cfg_file = Path(self.tmp.name) / "config.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "worker_url": "https://order-tracker.example.workers.dev",
+                    "icloud_account": "alice@icloud.example",
+                    "gmail_accounts": ["alice@example.com", "shopper@example.com"],
+                    "accounts": [
+                        {"email": "alice@icloud.example", "label": "iCloud", "color": "#3b82f6"},
+                        {"email": "alice@example.com", "label": "Personal", "color": "not-a-hex"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(get_icloud_account(cfg_file), "alice@icloud.example")
+        self.assertEqual(get_gmail_accounts(cfg_file), ["alice@example.com", "shopper@example.com"])
+        ui = get_ui_accounts(cfg_file)
+        self.assertEqual(len(ui), 2)
+        self.assertEqual(ui[0]["color"], "#3b82f6")
+        self.assertTrue(ui[1]["color"].startswith("#") and len(ui[1]["color"]) == 7)
+        self.assertEqual(get_all_user_emails(cfg_file), {"alice@icloud.example", "alice@example.com", "shopper@example.com"})
+
+        worker_src = (Path(__file__).resolve().parent.parent / "worker" / "src" / "index.js").read_text(encoding="utf-8")
+        for marker in (
+            "SYNC_COOLDOWN_SECONDS",
+            "MAX_SYNCS_PER_DAY",
+            "READ_BURST_LIMIT",
+            "PATCH_BURST_LIMIT",
+            "MANUAL_REFRESH_COOLDOWN_MS",
+            "Cooldown active",
+            "APP_HTML_TEMPLATE",
+        ):
+            self.assertIn(marker, worker_src)
+
+        root = Path(__file__).resolve().parent.parent
+        tracked_files = [
+            root / "README.md",
+            root / "config.example.json",
+            root / "worker" / "wrangler.example.jsonc",
+            root / "worker" / "src" / "index.js",
+            *sorted((root / "sync").glob("*.py")),
+            *sorted((root / "tests").glob("*.py")),
+        ]
+        forbidden = [base64.b64decode(tok).decode("utf-8") for tok in ['ZWx4cnJy', 'ZXBoZXJycnM=', 'ZWx4ci1vcmRlcnM=', 'NGFiNzczOTg=', 'MzhhMzBlYTc=', 'cGF0aWVudC1ib2F0', 'eXZoYy14d3Ri']]
+        for path in tracked_files:
+            if not path.exists():
+                continue
+            content = path.read_text(encoding="utf-8").lower()
+            for secret in forbidden:
+                self.assertNotIn(secret, content, f"Personal literal {secret!r} leaked into {path.name}")
+
+
+if __name__ == "__main__":
+    unittest.main()

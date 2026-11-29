@@ -1,0 +1,13 @@
+{
+  "worker_url": "https://order-tracker.your-subdomain.workers.dev",
+  "icloud_account": "you@icloud.com",
+  "gmail_accounts": [
+    "you@gmail.com",
+    "shopping@gmail.com"
+  ],
+  "accounts": [
+    { "email": "you@icloud.com", "label": "iCloud", "color": "#3b82f6" },
+    { "email": "you@gmail.com", "label": "Personal", "color": "#af52de" },
+    { "email": "shopping@gmail.com", "label": "Shopping", "color": "#30d158" }
+  ]
+}
