@@ -8,14 +8,6 @@
   Private, iOS-native parcel &amp; order tracker powered by <strong>Cloudflare Workers + D1 + Zero Trust Access</strong>, synced locally from your Gmail and iCloud Mail inboxes with <strong>zero ongoing cost</strong>.
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/UI-iOS%20PWA%20%26%20Safari-007aff?style=flat-square" alt="iOS PWA & Safari" />
-  <img src="https://img.shields.io/badge/Edge-Cloudflare%20Workers%20%2B%20D1-f38020?style=flat-square" alt="Cloudflare Workers + D1" />
-  <img src="https://img.shields.io/badge/Auth-Cloudflare%20Access-2c6e91?style=flat-square" alt="Cloudflare Access" />
-  <img src="https://img.shields.io/badge/Sync-Python%203%20(Mac)-3776ab?style=flat-square" alt="Python 3 Mac Sync" />
-  <img src="https://img.shields.io/badge/Cloudflare%20Cost-%240%20Free%20Tier-248a3d?style=flat-square" alt="$0 Free Tier" />
-</p>
-
 ---
 
 ## Screenshots
