@@ -158,7 +158,7 @@ BAD_URL_SUBSTRINGS = (
 )
 
 SURVEY_SUBJECT_PATTERN = re.compile(
-    r"\bhow did we do\b|\bhow was your order\b|\bhow was it\?\b|\breview your (order|purchase)\b|\brate your (order|delivery|experience)\b",
+    r"\bhow did we do\b|\bhow was your order\b|\bhow was it\?\b|\bhow did it go\b|\breview your (order|purchase)\b|\brate your (order|delivery|experience)\b",
     re.I,
 )
 
@@ -376,7 +376,7 @@ def _detect_status(subject: str, text: str) -> tuple[str | None, int]:
 
     # 4. Subject-first Shipped / Dispatched / Carrier received
     if re.search(
-        r"\b(has shipped|is shipped|have shipped|has been shipped|dispatched|has been dispatched|on its way|on the way|we['’]?re expecting your .*parcel|we['’]?ve got your .*parcel|we have (?:received )?your parcel|shipment from order|shipping update|something new is on its way)\b",
+        r"\b(has shipped|is shipped|have shipped|has been shipped|dispatched|has been dispatched|on its way|on the way|we['’]?re expecting your .*parcel|we['’]?ve got your .*parcel|we have (?:received )?your parcel|shipment from order|shipping update|something new is on its way|is being sent to relay|will be delivered by relay)\b",
         subj,
     ):
         return "shipped", 5
@@ -689,16 +689,21 @@ def _extract_retailer(display_name: str, from_domain: str, subject: str, text: s
             re.compile(r"\bwe['’]?ve got your\s+([A-Za-z0-9 &.'()-]{2,40}?)\s+parcel\b", re.I),
             re.compile(r"\bwe['’]?ve delivered your\s+([A-Za-z0-9 &.'()-]{2,40}?)\s+parcel\b", re.I),
             re.compile(r"\bwe['’]?re expecting your\s+([A-Za-z0-9 &.'()-]{2,40}?)\s+parcel\b", re.I),
-            re.compile(r"\byour\s+([A-Za-z0-9 &.'()-]{2,45}?)\s+parcel\s+(?:is with|is out for delivery|is due to be delivered|has been delivered|was delivered|is on its way)\b", re.I),
+            re.compile(r"\byour\s+([A-Za-z0-9 &.'()-]{2,45}?)\s+(?:parcel|order)\s+(?:is with|is out for delivery|is due to be delivered|is scheduled for delivery|is scheduled to arrive|is being sent to|will be delivered by|will be out for delivery|has been delivered|was delivered|is on its way)\b", re.I),
+            re.compile(r"\benjoy your\s+([A-Za-z0-9 &.'()-]{2,45}?)\s+(?:order|parcel)\b", re.I),
             re.compile(r"\bdeliver(?:ing)? your\s+([A-Za-z0-9 &.'()-]{2,40}?)\s+(?:parcel|order)\b", re.I),
         ]
+        generic_carrier_words = {
+            "royal mail", "evri", "dpd", "relay", "dhl", "ups", "fedex", "yodel", "inpost",
+            "parcel", "delivery", "courier", "new", "upcoming", "recent", "next", "latest", "online",
+        }
         for scope in (subject, text[:900]):
             for pat in patterns:
                 m = pat.search(scope)
                 if m:
                     name = m.group(1).strip(" .:-")
                     name = re.sub(r"^Arvato\s+", "", name, flags=re.I)
-                    if name.lower() not in ("royal mail", "evri", "dpd", "parcel", "delivery", "courier"):
+                    if name.lower() not in generic_carrier_words:
                         return _normalize_retailer_display(name)
         return carrier or display_name or from_domain
 
@@ -735,7 +740,15 @@ def _extract_total(text: str) -> str | None:
 def _extract_eta(subject: str, text: str, status: str) -> str | None:
     if status == "delivered":
         return None
-    if re.search(r"\bdue to be delivered today\b|\barriving today\b", subject + "\n" + text[:800], re.I):
+    head = subject + "\n" + text[:800]
+    m_win = re.search(
+        r"\bscheduled to arrive today between\s+(\d{1,2}:\d{2}\s*[AP]M)\s*(?:and|-|–)\s*(\d{1,2}:\d{2}\s*[AP]M)\b",
+        head,
+        re.I,
+    )
+    if m_win:
+        return f"Today, {m_win.group(1)}–{m_win.group(2)}"
+    if re.search(r"\bdue to be delivered today\b|\barriving today\b|\bscheduled (?:for delivery|to arrive) today\b", head, re.I):
         return "Today"
     if re.search(r"\bdelivery of your package tomorrow\b|\barriving tomorrow\b", text[:800], re.I):
         return "Tomorrow"

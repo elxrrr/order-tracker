@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable
 
 from .email_parser import CARRIER_DOMAINS, ParsedEmailEvent, build_canonical_tracking_url
@@ -65,6 +65,18 @@ def _norm_token(val: str | None) -> str:
 def _is_evri_business_ref(trk: str | None) -> bool:
     norm = _norm_token(trk)
     return bool(re.fullmatch(r"\d{7,9}", norm))
+
+
+def _is_cross_border_tracking(trk: str | None) -> bool:
+    norm = (trk or "").strip().upper()
+    if not norm:
+        return False
+    return bool(
+        re.fullmatch(
+            r"(?:4PX[A-Z0-9]{10,}|WNB[A-Z0-9]{10,}|YT\d{14,20}|LP\d{12,18}|YW[A-Z0-9]{10,}|[A-Z0-9]{12,24}CN)",
+            norm,
+        )
+    )
 
 
 def _same_order_suffix(ord_a: str | None, ord_b: str | None) -> bool:
@@ -209,18 +221,28 @@ def _absorb_group(primary: dict, secondary: dict) -> None:
     elif not primary.get("estimated_delivery") and secondary.get("estimated_delivery"):
         primary["estimated_delivery"] = secondary["estimated_delivery"]
 
-    if not primary.get("carrier") and secondary.get("carrier"):
-        primary["carrier"] = secondary["carrier"]
     sec_trk = secondary.get("tracking_number")
+    upgrade_relay = (
+        not primary.get("carrier")
+        and secondary.get("carrier") == "Relay"
+        and bool(sec_trk)
+        and _is_cross_border_tracking(primary.get("tracking_number"))
+    )
+    if (not primary.get("carrier") and secondary.get("carrier")) or upgrade_relay:
+        primary["carrier"] = secondary["carrier"]
     if sec_trk and (
         not primary.get("tracking_number")
         or (_is_evri_business_ref(primary.get("tracking_number")) and not _is_evri_business_ref(sec_trk))
+        or upgrade_relay
     ):
         primary["tracking_number"] = sec_trk
     if secondary.get("tracking_url"):
-        primary["tracking_url"] = _prefer_tracking_url(
-            primary.get("tracking_url"), secondary["tracking_url"], primary.get("tracking_number")
-        )
+        if upgrade_relay:
+            primary["tracking_url"] = secondary["tracking_url"]
+        else:
+            primary["tracking_url"] = _prefer_tracking_url(
+                primary.get("tracking_url"), secondary["tracking_url"], primary.get("tracking_number")
+            )
     if not primary.get("total_amount") and secondary.get("total_amount"):
         primary["total_amount"] = secondary["total_amount"]
 
@@ -314,6 +336,19 @@ def merge_events(events: Iterable[ParsedEmailEvent], now_dt: datetime | None = N
                 if abs((ev.event_dt - g["_last_dt"]).total_seconds()) <= 1200:
                     _add_match(g)
                     break
+
+        if not matches and ev.carrier == "Relay" and not norm_trk:
+            # Rule D1: Fold tracking-less Relay delivery/update email onto a unique recent same-account Relay shipment
+            relay_candidates = [
+                g
+                for g in groups
+                if g["account"] == ev.account
+                and g.get("carrier") == "Relay"
+                and abs((ev.event_dt - g["_last_dt"]).total_seconds()) <= 36 * 3600
+                and (g["status"] != "delivered" or g.get("delivered_date") == ev.event_dt.date().isoformat())
+            ]
+            if len(relay_candidates) == 1:
+                _add_match(relay_candidates[0])
 
         target = None
         if matches:
@@ -440,6 +475,40 @@ def merge_events(events: Iterable[ParsedEmailEvent], now_dt: datetime | None = N
             by_tracking[eff_trk] = target
         if ev.thread_id:
             by_thread[(ev.account, ev.thread_id)] = target
+
+    # Rule D2: Uniquely link remaining anonymous Relay parcels with carrier-less cross-border merchant orders (4PX/WNB/YT/LP)
+    for rg in list(groups):
+        if rg not in groups:
+            continue
+        if rg.get("retailer") != "Relay" or rg.get("carrier") != "Relay":
+            continue
+        if rg.get("order_number") or rg.get("_items"):
+            continue
+        rg_start = date.fromisoformat(rg["order_date"])
+        candidates = []
+        for cg in groups:
+            if cg is rg or cg["account"] != rg["account"]:
+                continue
+            if _is_generic_retailer(cg["retailer"]) or cg.get("carrier") is not None:
+                continue
+            if not _is_cross_border_tracking(cg.get("tracking_number")):
+                continue
+            if (
+                rg["status"] == "delivered"
+                and cg["status"] == "delivered"
+                and rg.get("delivered_date")
+                and cg.get("delivered_date")
+            ):
+                if abs((date.fromisoformat(rg["delivered_date"]) - date.fromisoformat(cg["delivered_date"])).days) <= 2:
+                    candidates.append(cg)
+                    continue
+            cg_start = date.fromisoformat(cg["order_date"])
+            cg_last = cg["_last_dt"].date()
+            if (cg_start - timedelta(days=1)) <= rg_start <= (cg_last + timedelta(days=12)):
+                candidates.append(cg)
+        if len(candidates) == 1:
+            _absorb_group(candidates[0], rg)
+            groups.remove(rg)
 
     # Stale delivery completion heuristic + strip internal scratch keys
     cutoff_ofd = ref_now - timedelta(days=14)

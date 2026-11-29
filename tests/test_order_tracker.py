@@ -919,6 +919,114 @@ class StorageAndServerTests(unittest.TestCase):
             for secret in forbidden:
                 self.assertNotIn(secret, content, f"Personal literal {secret!r} leaked into {path.name}")
 
+    def test_relay_retailer_extraction_delivery_merge_and_cross_border_handoff(self) -> None:
+        # 1) ASOS order confirmation + Relay pre-advice + Relay scheduled ETA + Relay delivery without brand in subject
+        ev_asos_conf = parse_order_email(
+            account="alice@example.com",
+            message_id="as-1",
+            thread_id="as-1",
+            from_header="ASOS <orders@asos.com>",
+            subject="Thanks for your order!",
+            date_header="Wed, 10 Jun 2026 08:00:00 +0000",
+            html_body="<p>Order number: 1049667495</p><p>Items ordered</p><p>Estee Lauder Foundation</p>",
+        )
+        ev_relay_preadvice = parse_order_email(
+            account="alice@example.com",
+            message_id="rel-a1",
+            thread_id="rel-a1",
+            from_header="Relay <notifications@relaytech.co>",
+            subject="Your ASOS parcel is being sent to Relay: Check your delivery or pickup options",
+            date_header="Wed, 10 Jun 2026 08:04:00 +0000",
+            html_body='<p>Your ASOS parcel will be delivered by Relay</p><p>Tracking no: RELR548X9TMJ</p><a href="https://u32227441.ct.sendgrid.net/ls/click?upn=abc">Track</a>',
+        )
+        ev_relay_eta = parse_order_email(
+            account="alice@example.com",
+            message_id="rel-a2",
+            thread_id="rel-a2",
+            from_header="Relay <notifications@relaytech.co>",
+            subject="Your ASOS parcel is scheduled for delivery today",
+            date_header="Fri, 12 Jun 2026 07:00:00 +0000",
+            html_body="<p>Your ASOS order is scheduled to arrive today between 10:10 AM and 2:10 PM</p><p>Tracking no: RELR548X9TMJ</p>",
+        )
+        ev_relay_deliv = parse_order_email(
+            account="alice@example.com",
+            message_id="rel-a3",
+            thread_id="rel-a3",
+            from_header="Relay <notifications@relaytech.co>",
+            subject="Your parcel has been delivered",
+            date_header="Fri, 12 Jun 2026 13:22:00 +0000",
+            html_body="<p>Enjoy your ASOS order !</p><p>Tracking no: RELR548X9TMJ</p>",
+        )
+        assert ev_asos_conf and ev_relay_preadvice and ev_relay_eta and ev_relay_deliv
+        self.assertEqual(ev_relay_preadvice.status, "shipped")
+        self.assertEqual(ev_relay_preadvice.retailer, "ASOS")
+        self.assertEqual(ev_relay_preadvice.tracking_number, "RELR548X9TMJ")
+        self.assertEqual(ev_relay_eta.estimated_delivery, "Today, 10:10 AM–2:10 PM")
+        self.assertEqual(ev_relay_deliv.retailer, "ASOS")
+
+        merged_asos = merge_events([ev_asos_conf, ev_relay_preadvice, ev_relay_eta, ev_relay_deliv])
+        self.assertEqual(len(merged_asos), 1)
+        self.assertEqual(merged_asos[0]["retailer"], "ASOS")
+        self.assertEqual(merged_asos[0]["carrier"], "Relay")
+        self.assertEqual(merged_asos[0]["tracking_number"], "RELR548X9TMJ")
+        self.assertEqual(merged_asos[0]["status"], "delivered")
+        self.assertEqual(merged_asos[0]["order_number"], "1049667495")
+
+        # 2) Post-delivery review prompt "how did it go?" is filtered out
+        self.assertIsNone(
+            parse_order_email(
+                account="shopper@example.com",
+                message_id="loox-1",
+                thread_id="loox-1",
+                from_header="ExampleBrand <no-reply@loox.io>",
+                subject="Order #26675, how did it go?",
+                date_header="Fri, 27 Nov 2026 12:00:00 +0000",
+                plain_body="Share how things look and feel.",
+            )
+        )
+
+        # 3) Rule D1 (tracking-less Relay delivery folds onto RELR shipment) + Rule D2 (anonymous Relay links to unique 4PX cross-border order)
+        ev_4px_ship = parse_order_email(
+            account="shopper@example.com",
+            message_id="kb-1",
+            thread_id="kb-1",
+            from_header="ExampleCraft <support@examplecraft.com>",
+            subject="Shipping update for order #26675",
+            date_header="Thu, 29 Oct 2026 10:00:00 +0000",
+            html_body="<p>Order #26675</p><p>4PX tracking number: 4PX3003314285320CN</p><p>Items in this shipment</p><p>Cosplay Accessory Set</p>",
+        )
+        ev_rel_anon_1 = parse_order_email(
+            account="shopper@example.com",
+            message_id="rel-b1",
+            thread_id="rel-b1",
+            from_header="Relay <notifications@relaytech.co>",
+            subject="Your  order will be delivered by Relay: your nearest shop is just round the corner",
+            date_header="Thu, 29 Oct 2026 15:00:00 +0000",
+            html_body='<p>Tracking no: RELR4GJ3CGPF</p><a href="https://u32227441.ct.sendgrid.net/ls/click?upn=xyz">Track</a>',
+        )
+        ev_rel_anon_2 = parse_order_email(
+            account="shopper@example.com",
+            message_id="rel-b2",
+            thread_id="rel-b2",
+            from_header="Relay <notifications@relaytech.co>",
+            subject="Your parcel has been delivered",
+            date_header="Fri, 30 Oct 2026 18:00:00 +0000",
+            html_body="<p>Enjoy your order!</p><p>Your order was delivered.</p>",
+        )
+        assert ev_4px_ship and ev_rel_anon_1 and ev_rel_anon_2
+        self.assertEqual(ev_rel_anon_1.retailer, "Relay")
+        self.assertEqual(ev_rel_anon_1.status, "shipped")
+        self.assertEqual(ev_rel_anon_2.retailer, "Relay")
+
+        merged_xb = merge_events([ev_4px_ship, ev_rel_anon_1, ev_rel_anon_2])
+        self.assertEqual(len(merged_xb), 1)
+        xb = merged_xb[0]
+        self.assertEqual(xb["retailer"], "ExampleCraft")
+        self.assertEqual(xb["carrier"], "Relay")
+        self.assertEqual(xb["tracking_number"], "RELR4GJ3CGPF")
+        self.assertEqual(xb["status"], "delivered")
+        self.assertEqual(xb["order_number"], "26675")
+
 
 if __name__ == "__main__":
     unittest.main()
