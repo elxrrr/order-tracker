@@ -1780,6 +1780,7 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
             if (low.indexOf("track.amazon.") !== -1 && low.indexOf(trk.toLowerCase()) !== -1) return raw;
             if (low.indexOf("track.dhlecommerce.co.uk/") !== -1 && low.indexOf(trk.toLowerCase()) !== -1) return raw;
             if (low.indexOf("inpost.co.uk/tracking") !== -1 && low.indexOf(trk.toLowerCase()) !== -1) return raw;
+            if ((low.indexOf("postnl.nl/tracktrace") !== -1 || low.indexOf("internationalparceltracking.com") !== -1) && low.indexOf(trk.toLowerCase()) !== -1) return raw;
           }
         }
 
@@ -1795,6 +1796,7 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
           }
           if (carrier === "Yodel" || carrier === "InPost") return "https://inpost.co.uk/tracking?number=" + enc;
           if (carrier === "Parcelforce") return "https://www.parcelforce.com/track-trace?trackNumber=" + enc;
+          if (carrier === "PostNL") return "https://www.internationalparceltracking.com/#/search?barcode=" + enc;
           if (carrier === "UPS") return "https://www.ups.com/track?tracknum=" + enc;
           if (carrier === "FedEx") return "https://www.fedex.com/fedextrack/?trknbr=" + enc;
           if (carrier === "USPS") return "https://tools.usps.com/go/TrackConfirmAction?tLabels=" + enc;

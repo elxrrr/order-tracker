@@ -27,7 +27,8 @@ GMAIL_IMAP_PORT = 993
 SUBJECT_KEYWORDS = (
     'subject:(order OR shipped OR dispatched OR delivery OR tracking OR parcel OR delivered '
     'OR shipment OR arriving OR "on its way" OR "on the way" OR "out for delivery" '
-    'OR "ready to collect" OR "ready for collection" OR "ready for pickup" OR "we got your") '
+    'OR "ready to collect" OR "ready for collection" OR "ready for pickup" OR "we got your" '
+    'OR "kit has been registered" OR "kit registered") '
     '-category:promotions -category:social -from:me'
 )
 

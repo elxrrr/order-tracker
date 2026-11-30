@@ -1350,6 +1350,68 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertTrue(trimmed.startswith("2026-11-30 line "))
         self.assertIn("line 079 ok", trimmed)
 
+    def test_postnl_recognition_and_kit_registered_marks_delivered(self) -> None:
+        self.assertEqual(
+            build_canonical_tracking_url("PostNL", "3SEXAMPLE123456", None),
+            "https://www.internationalparceltracking.com/#/search?barcode=3SEXAMPLE123456",
+        )
+        ev_barcode = parse_order_email(
+            account="alice@example.com",
+            message_id="pnl-1",
+            thread_id="pnl-1",
+            from_header="PostNL <noreply@postnl.nl>",
+            subject="Your parcel is on its way",
+            date_header="Sun, 22 Nov 2026 10:00:00 +0000",
+            plain_body="Tracking number: 3SEXAMPLE123456",
+        )
+        assert ev_barcode is not None
+        self.assertEqual(ev_barcode.carrier, "PostNL")
+        self.assertEqual(ev_barcode.tracking_number, "3SEXAMPLE123456")
+        self.assertEqual(
+            ev_barcode.tracking_url,
+            "https://www.internationalparceltracking.com/#/search?barcode=3SEXAMPLE123456",
+        )
+
+        ev_conf = parse_order_email(
+            account="alice@example.com",
+            message_id="23m-1",
+            thread_id="23m-1",
+            from_header="23andMe <donotreply@23andme.com>",
+            subject="23andMe Order Confirmation (M1192793386175898)",
+            date_header="Fri, 20 Nov 2026 20:36:21 +0000",
+            plain_body="Order M1192793386175898\nItems ordered\nPremium Ancestry + Health Membership",
+        )
+        ev_ship = parse_order_email(
+            account="alice@example.com",
+            message_id="23m-2",
+            thread_id="23m-2",
+            from_header="23andMe <donotreply@23andme.com>",
+            subject="Your 23andMe order has shipped (M1192793386175898)",
+            date_header="Mon, 23 Nov 2026 12:38:12 +0000",
+            plain_body="Your order is on the way. Your order has shipped via PostNL.",
+        )
+        ev_reg = parse_order_email(
+            account="alice@example.com",
+            message_id="23m-3",
+            thread_id="23m-3",
+            from_header="23andMe <donotreply@23andme.com>",
+            subject="Your kit has been registered",
+            date_header="Wed, 25 Nov 2026 14:23:34 +0000",
+            plain_body="You have successfully registered your kit. We're waiting to receive your kit at the lab.",
+        )
+        assert ev_conf and ev_ship and ev_reg
+        self.assertEqual(ev_ship.carrier, "PostNL")
+        self.assertEqual(ev_reg.status, "delivered")
+
+        merged = merge_events([ev_conf, ev_ship, ev_reg])
+        self.assertEqual(len(merged), 1)
+        m = merged[0]
+        self.assertEqual(m["retailer"], "23andMe")
+        self.assertEqual(m["carrier"], "PostNL")
+        self.assertEqual(m["status"], "delivered")
+        self.assertEqual(m["delivered_date"], "2026-11-25")
+        self.assertEqual(m["title"], "Premium Ancestry + Health Membership")
+
 
 if __name__ == "__main__":
     unittest.main()

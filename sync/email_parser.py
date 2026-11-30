@@ -37,6 +37,9 @@ CARRIER_DOMAINS = {
     "dhlecommerce.co.uk": "DHL",
     "relaytech.co": "Relay",
     "dxdelivery.com": "DX Express",
+    "postnl.nl": "PostNL",
+    "postnl.post": "PostNL",
+    "internationalparceltracking.com": "PostNL",
 }
 
 FOOD_DELIVERY_DOMAINS = {
@@ -120,6 +123,8 @@ TRACKING_URL_HINTS = (
     "inpost.co.uk",
     "manage.inpost.co.uk",
     "parcelforce.com/track",
+    "postnl.nl/tracktrace",
+    "internationalparceltracking.com",
     "aftership.com",
     "parcelapp.net",
     "17track.net",
@@ -367,6 +372,8 @@ def _detect_status(subject: str, text: str) -> tuple[str | None, int]:
         return "out_for_delivery", 5
 
     # 3. Subject-first Delivered (ignore future/generic "will be delivered" / "delivered by relay")
+    if re.search(r"\bkit\s+(?:has been\s+)?registered\b", subj):
+        return "delivered", 5
     if re.search(r"\bdelivered\b", subj) and not re.search(
         r"\b(will|due|scheduled|to)\s+be\s+delivered\b|\bdelivered by relay\b|\bundelivered\b|\bnot delivered\b",
         subj,
@@ -476,6 +483,8 @@ def build_canonical_tracking_url(
                 return raw
             if "inpost.co.uk/tracking" in low and trk.lower() in low:
                 return raw
+            if ("postnl.nl/tracktrace" in low or "internationalparceltracking.com" in low) and trk.lower() in low:
+                return raw
 
     if carrier and trk and not re.fullmatch(r"\d{7,9}", trk):
         if carrier == "Royal Mail":
@@ -494,6 +503,8 @@ def build_canonical_tracking_url(
             return f"https://inpost.co.uk/tracking?number={trk}"
         if carrier == "Parcelforce":
             return f"https://www.parcelforce.com/track-trace?trackNumber={trk}"
+        if carrier == "PostNL":
+            return f"https://www.internationalparceltracking.com/#/search?barcode={trk}"
         if carrier == "UPS":
             return f"https://www.ups.com/track?tracknum={trk}"
         if carrier == "FedEx":
@@ -607,6 +618,7 @@ def _extract_tracking(
             re.compile(r"\b(REL[A-Z0-9]{8,16})\b"),
             re.compile(r"\b(UK\d{10,14})\b"),
             re.compile(r"\b(TBA\d{12,15})\b"),
+            re.compile(r"\b(3S[A-Z0-9]{11,15}|[A-Z]{2}\d{9}NL)\b"),
         ]
         for pat in tn_patterns:
             m = pat.search(body_head)
@@ -622,6 +634,8 @@ def _extract_tracking(
             carrier = "Evri"
         elif re.match(r"^[A-Z]{2}\d{9}GB$", tracking_number):
             carrier = "Royal Mail"
+        elif re.match(r"^(?:3S[A-Z0-9]{11,15}|[A-Z]{2}\d{9}NL)$", tracking_number):
+            carrier = "PostNL"
         elif tracking_number.startswith("JJD"):
             carrier = "InPost"
         elif tracking_number.startswith("REL"):
@@ -642,6 +656,7 @@ def _extract_tracking(
             ("yodel", "Yodel"),
             ("inpost", "InPost"),
             ("parcelforce", "Parcelforce"),
+            ("postnl", "PostNL"),
             ("dhl", "DHL"),
             ("fedex", "FedEx"),
             ("ups", "UPS"),

@@ -24,7 +24,7 @@ IMAP_PORT = 993
 SUBJECT_FILTER_RE = re.compile(
     r"\b(order|shipped|dispatched|delivery|tracking|parcel|delivered|shipment|arriving|package|"
     r"on its way|on the way|out for delivery|ready to collect|ready for collection|ready for pickup|"
-    r"we['’]?ve got your|we['’]?re expecting)\b",
+    r"we['’]?ve got your|we['’]?re expecting|kit\s+(?:has\s+been\s+)?registered)\b",
     re.I,
 )
 
