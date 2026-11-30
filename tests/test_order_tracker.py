@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import plistlib
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -10,11 +14,22 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
-import base64
 from sync.config import get_all_user_emails, get_gmail_accounts, get_icloud_account, get_ui_accounts
 from sync.email_parser import build_canonical_tracking_url, html_to_text_and_links, parse_order_email, sanitize_privacy
-from sync.gmail_client import _open_cache, get_sync_lookback_days, record_sync_watermark
+from sync.gmail_client import (
+    _discover_gmail_all_mail,
+    _open_cache,
+    _parse_imap_internaldate_ms,
+    _quote_imap_string,
+    _xgm_id_to_hex,
+    fetch_gmail_events,
+    get_gmail_app_password,
+    get_sync_lookback_days,
+    record_sync_watermark,
+)
+from sync.launchd_setup import LAUNCHD_LABEL, build_plist_dict, trim_log_if_needed
 from sync.local_server import load_worker_assets, make_handler
 from sync.order_merger import merge_events
 from sync.storage import diff_changed_orders, init_db, patch_order, query_orders, upsert_orders
@@ -1097,6 +1112,201 @@ class StorageAndServerTests(unittest.TestCase):
         new_order = dict(base_order, id="ord-diff-2", order_number="W101")
         changed_ids = [o["id"] for o in diff_changed_orders(self.conn, [dict(base_order), updated_order, new_order])]
         self.assertEqual(changed_ids, ["ord-diff-1", "ord-diff-2"])
+
+    def test_gmail_imap_helpers_mocked_sync_and_missing_creds_hint(self) -> None:
+        self.assertEqual(_quote_imap_string('a "b" \\ c'), '"a \\"b\\" \\\\ c"')
+        self.assertEqual(_xgm_id_to_hex("1853057491234567890"), f"{1853057491234567890:016x}")
+        self.assertEqual(
+            _parse_imap_internaldate_ms('1 (UID 42 INTERNALDATE " 9-Nov-2026 14:20:05 +0000" BODY[] {10}'),
+            str(int(datetime(2026, 11, 9, 14, 20, 5, tzinfo=timezone.utc).timestamp() * 1000)),
+        )
+
+        class FakeMailboxIMAP:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = lines
+
+            def list(self):
+                return ("OK", self._lines)
+
+        self.assertEqual(
+            _discover_gmail_all_mail(
+                FakeMailboxIMAP([
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    b'(\\All \\HasNoChildren) "/" "[Gmail]/Todos os e-mails"',
+                ])
+            ),
+            "[Gmail]/Todos os e-mails",
+        )
+        self.assertEqual(
+            _discover_gmail_all_mail(
+                FakeMailboxIMAP([
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    b'(\\HasNoChildren) "/" "[Gmail]/All Mail"',
+                ])
+            ),
+            "[Gmail]/All Mail",
+        )
+
+        with patch.dict(os.environ, {"GMAIL_APP_PASSWORD_ALICE_EXAMPLE_COM": " abcd efgh ijkl mnop "}):
+            self.assertEqual(get_gmail_app_password("alice@example.com"), "abcdefghijklmnop")
+
+        # Full mocked IMAP4_SSL fetch skipping cached hex ID and parsing uncached message via BODY.PEEK[]
+        cached_dec = "1850000000000000001"
+        fresh_dec = "1850000000000000002"
+        cached_hex = _xgm_id_to_hex(cached_dec)
+        fresh_hex = _xgm_id_to_hex(fresh_dec)
+        fresh_thrid_dec = "1850000000000000099"
+        fresh_thrid_hex = _xgm_id_to_hex(fresh_thrid_dec)
+
+        cache_path = Path(self.tmp.name) / "gmail_imap_cache.sqlite"
+        conn = _open_cache(cache_path)
+        now_dt = datetime.now(timezone.utc)
+        recent_rfc2822 = now_dt.strftime("%a, %d %b %Y %H:%M:%S +0000")
+        internal_str = now_dt.strftime("%d-%b-%Y %H:%M:%S +0000")
+        conn.execute(
+            """
+            INSERT INTO cached_emails (
+                account, message_id, thread_id, from_header, subject, date_header,
+                internal_ms, plain_body, html_body, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "alice@example.com",
+                cached_hex,
+                cached_hex,
+                "OldShop <orders@oldshop.com>",
+                "Your OldShop order #OLD-1 is confirmed",
+                recent_rfc2822,
+                str(int(now_dt.timestamp() * 1000)),
+                "Items ordered\nOld Item",
+                "",
+                now_dt.isoformat(),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        raw_email = (
+            f"From: NewShop <orders@newshop.com>\r\n"
+            f"Subject: Your NewShop order #NEW-77 is confirmed\r\n"
+            f"Date: {recent_rfc2822}\r\n"
+            f"Content-Type: text/plain; charset=utf-8\r\n"
+            f"\r\n"
+            f"Order #NEW-77\r\nItems ordered\r\nMerino Beanie\r\nOrder total: £25.00\r\n"
+        ).encode("utf-8")
+
+        fetch_calls: list[tuple[str, str]] = []
+        search_calls: list[tuple] = []
+
+        class MockIMAP4SSL:
+            def __init__(self, host: str, port: int) -> None:
+                self.logged_in = False
+                self.selected_box = None
+                self.logged_out = False
+
+            def login(self, user: str, pw: str):
+                assert user == "alice@example.com" and pw == "abcdefghijklmnop"
+                self.logged_in = True
+                return ("OK", [b"Logged in"])
+
+            def list(self):
+                return ("OK", [b'(\\All \\HasNoChildren) "/" "[Gmail]/All Mail"'])
+
+            def select(self, mailbox: str, readonly: bool = False):
+                assert readonly is True
+                self.selected_box = mailbox
+                return ("OK", [b"2"])
+
+            def uid(self, cmd: str, *args):
+                if cmd == "search":
+                    search_calls.append(args)
+                    if len(search_calls) == 1:
+                        return ("OK", [b"101 102"])
+                    return ("OK", [b""])
+                if cmd == "fetch":
+                    batch, spec = args[0], args[1]
+                    fetch_calls.append((batch, spec))
+                    if "BODY.PEEK[]" in spec:
+                        assert batch == "102"
+                        meta = (
+                            f'2 (UID 102 X-GM-MSGID {fresh_dec} X-GM-THRID {fresh_thrid_dec} '
+                            f'INTERNALDATE "{internal_str}" BODY[] {{{len(raw_email)}}}'
+                        ).encode("ascii")
+                        return ("OK", [(meta, raw_email), b")"])
+                    return (
+                        "OK",
+                        [
+                            f"1 (X-GM-MSGID {cached_dec} X-GM-THRID {cached_dec} UID 101)".encode("ascii"),
+                            f"2 (X-GM-MSGID {fresh_dec} X-GM-THRID {fresh_thrid_dec} UID 102)".encode("ascii"),
+                        ],
+                    )
+                raise AssertionError(f"Unexpected cmd {cmd}")
+
+            def logout(self):
+                self.logged_out = True
+                return ("BYE", [b"Logout"])
+
+        with (
+            patch.dict(os.environ, {"GMAIL_APP_PASSWORD_ALICE_EXAMPLE_COM": "abcd efgh ijkl mnop"}),
+            patch("sync.gmail_client.imaplib.IMAP4_SSL", MockIMAP4SSL),
+        ):
+            events = fetch_gmail_events(["alice@example.com"], days=30, cache_path=cache_path)
+
+        self.assertTrue(any("X-GM-RAW" in c for c in search_calls))
+        self.assertTrue(any("BODY.PEEK[]" in spec for _, spec in fetch_calls))
+        by_mid = {ev.message_id: ev for ev in events}
+        self.assertIn(cached_hex, by_mid)
+        self.assertIn(fresh_hex, by_mid)
+        self.assertEqual(by_mid[fresh_hex].thread_id, fresh_thrid_hex)
+        self.assertEqual(by_mid[fresh_hex].order_number, "NEW-77")
+        self.assertEqual(by_mid[fresh_hex].title, "Merino Beanie")
+
+        # Verify watermark written so next run is a 2d delta
+        check_conn = _open_cache(cache_path)
+        try:
+            self.assertEqual(get_sync_lookback_days(check_conn, "alice@example.com", max_days=183), (2, False))
+        finally:
+            check_conn.close()
+
+        # Verify helpful Keychain error when no App Password & CLI lacks credentials
+        missing_cache = Path(self.tmp.name) / "missing_creds.sqlite"
+        with (
+            patch.dict(os.environ, {"GMAIL_APP_PASSWORD": ""}, clear=False),
+            patch(
+                "sync.gmail_client.subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess(["security"], 44, "", "SecKeychainSearchCopyNext: item not found"),
+                    subprocess.CompletedProcess(["gmail"], 1, "", "failed to obtain credentials: no credentials found"),
+                ],
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                fetch_gmail_events(["missing@example.com"], days=7, cache_path=missing_cache)
+        self.assertIn("order-tracker-gmail", str(ctx.exception))
+
+    def test_launchd_plist_builder_and_log_trimming(self) -> None:
+        fake_root = Path(self.tmp.name) / "order-tracker"
+        plist_dict = build_plist_dict(fake_root, "/usr/bin/python3", interval_seconds=7200)
+        self.assertEqual(plist_dict["Label"], LAUNCHD_LABEL)
+        self.assertEqual(plist_dict["StartInterval"], 7200)
+        self.assertTrue(plist_dict["RunAtLoad"])
+        self.assertEqual(plist_dict["ProgramArguments"], ["/usr/bin/python3", "-m", "sync.launchd_setup", "run-scheduled"])
+        self.assertEqual(plist_dict["WorkingDirectory"], str(fake_root.resolve()))
+        self.assertTrue(plist_dict["StandardOutPath"].endswith("/data/sync.log"))
+
+        raw_xml = plistlib.dumps(plist_dict)
+        round_trip = plistlib.loads(raw_xml)
+        self.assertEqual(round_trip, plist_dict)
+
+        log_path = Path(self.tmp.name) / "sync.log"
+        lines = [f"2026-11-30 line {i:03d} ok\n" for i in range(80)]
+        log_path.write_text("".join(lines), encoding="utf-8")
+        self.assertGreater(log_path.stat().st_size, 500)
+        trim_log_if_needed(log_path, max_bytes=500, keep_bytes=250)
+        trimmed = log_path.read_text(encoding="utf-8")
+        self.assertLessEqual(len(trimmed.encode("utf-8")), 250)
+        self.assertTrue(trimmed.startswith("2026-11-30 line "))
+        self.assertIn("line 079 ok", trimmed)
 
 
 if __name__ == "__main__":

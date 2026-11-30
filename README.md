@@ -106,11 +106,14 @@ Set Worker variables in `worker/wrangler.jsonc` (or Cloudflare Dashboard -> Work
 
 ### 4. Store Credentials in macOS Keychain
 
-Create an Apple App-Specific Password at [account.apple.com](https://account.apple.com) (**Sign-In and Security -> App-Specific Passwords**), then store your secrets securely in Keychain:
+Create an Apple App-Specific Password at [account.apple.com](https://account.apple.com) (**Sign-In and Security -> App-Specific Passwords**) for iCloud Mail, and a **Google App Password** at [myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) (requires 2-Step Verification) for each Gmail account, then store them securely in Keychain:
 
 ```bash
 # iCloud IMAP App-Specific Password
 security add-generic-password -U -s order-tracker-icloud -a you@icloud.com -w
+
+# Gmail IMAP App Passwords (repeat for each Gmail address)
+security add-generic-password -U -s order-tracker-gmail -a you@gmail.com -w
 
 # Worker sync secret + Cloudflare Access Service Token
 security add-generic-password -U -s order-tracker-sync-secret -a order-tracker -w
@@ -135,3 +138,23 @@ python3 -m unittest discover -s tests -v
 ```
 
 Open your Worker URL in **Safari on iPhone**, sign in with your One-Time PIN, and optionally tap **Share -> Add to Home Screen** for standalone PWA mode.
+
+### 6. Automatic Background Sync on macOS (Optional)
+
+You can let your Mac run incremental delta syncs automatically in the background via `launchd` (every 2 hours by default while your Mac is awake) and view/toggle it in **System Settings -> General -> Login Items & Extensions -> Allow in the Background**:
+
+```bash
+# Install & start background sync every 2 hours (customize with --interval SECONDS, min 300)
+python3 -m sync.launchd_setup install
+
+# Check LaunchAgent status and inspect recent data/sync.log output
+python3 -m sync.launchd_setup status
+
+# Run an immediate sync with summary & log output (or double-click scripts/sync-now.command)
+python3 -m sync.launchd_setup run
+
+# Stop & remove the background job
+python3 -m sync.launchd_setup uninstall
+```
+
+All run output is saved locally to gitignored `data/sync.log` (automatically trimmed once it exceeds 512 KB).
