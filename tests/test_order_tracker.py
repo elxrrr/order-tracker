@@ -1358,7 +1358,7 @@ class StorageAndServerTests(unittest.TestCase):
     def test_launchd_plist_builder_and_log_trimming(self) -> None:
         fake_root = Path(self.tmp.name) / "order-tracker"
         default_plist = build_plist_dict(fake_root, "/usr/bin/python3")
-        self.assertEqual(default_plist["StartInterval"], 1800)
+        self.assertEqual(default_plist["StartInterval"], 3600)
 
         plist_dict = build_plist_dict(fake_root, "/usr/bin/python3", interval_seconds=7200)
         self.assertEqual(plist_dict["Label"], LAUNCHD_LABEL)

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 LAUNCHD_LABEL = "com.order-tracker.sync"
-DEFAULT_INTERVAL_SECONDS = 1800
+DEFAULT_INTERVAL_SECONDS = 3600
 MAX_LOG_BYTES = 512 * 1024
 KEEP_LOG_BYTES = 200 * 1024
 REPO_ROOT = Path(__file__).resolve().parent.parent
