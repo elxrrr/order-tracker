@@ -200,14 +200,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.push and not args.local_only:
             push_payload = orders if full_sync else changed_orders
-            mode_label = "full" if full_sync else "delta"
-            remote_res = push_to_worker(
-                push_payload,
-                synced_accounts,
-                config_path=DEFAULT_CONFIG_PATH,
-                full_sync=full_sync,
-            )
-            print(f"Pushed {len(push_payload)}/{len(orders)} orders ({mode_label}) to Cloudflare Worker: {remote_res}")
+            if not full_sync and not push_payload:
+                print("No order changes detected — skipping Cloudflare push (0 D1 writes).")
+            else:
+                mode_label = "full" if full_sync else "delta"
+                remote_res = push_to_worker(
+                    push_payload,
+                    synced_accounts,
+                    config_path=DEFAULT_CONFIG_PATH,
+                    full_sync=full_sync,
+                )
+                print(f"Pushed {len(push_payload)}/{len(orders)} orders ({mode_label}) to Cloudflare Worker: {remote_res}")
         if args.summary:
             print_summary(conn)
     finally:

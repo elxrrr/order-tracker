@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 LAUNCHD_LABEL = "com.order-tracker.sync"
-DEFAULT_INTERVAL_SECONDS = 7200
+DEFAULT_INTERVAL_SECONDS = 1800
 MAX_LOG_BYTES = 512 * 1024
 KEEP_LOG_BYTES = 200 * 1024
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -127,8 +127,12 @@ def _cmd_install(interval_seconds: int) -> int:
         print(f"Failed to load LaunchAgent: {err}", file=sys.stderr)
         return boot.returncode or 1
 
-    hours = interval_seconds / 3600
-    freq_label = f"{int(hours)}h" if hours >= 1 and interval_seconds % 3600 == 0 else f"{interval_seconds}s"
+    if interval_seconds >= 3600 and interval_seconds % 3600 == 0:
+        freq_label = f"{interval_seconds // 3600}h"
+    elif interval_seconds % 60 == 0 and interval_seconds < 3600:
+        freq_label = f"{interval_seconds // 60}m"
+    else:
+        freq_label = f"{interval_seconds}s"
     print(f"Installed LaunchAgent: {LAUNCHD_LABEL} (every {freq_label})")
     print(f"  Plist: {plist_path}")
     print(f"  Log:   {log_path}")

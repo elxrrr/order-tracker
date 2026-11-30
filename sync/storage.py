@@ -120,6 +120,17 @@ def diff_changed_orders(conn: sqlite3.Connection, orders: list[dict]) -> list[di
         for r in rows:
             existing_by_id[r["id"]] = dict(r)
 
+    coalesce_fields = {
+        "order_number",
+        "carrier",
+        "tracking_number",
+        "tracking_url",
+        "delivered_date",
+        "total_amount",
+        "image_url",
+        "items_json",
+    }
+
     changed: list[dict] = []
     for item in orders:
         oid = item.get("id")
@@ -140,6 +151,24 @@ def diff_changed_orders(conn: sqlite3.Connection, orders: list[dict]) -> list[di
             if f == "email_count":
                 new_val = int(new_val or 1)
                 old_val = int(cur.get(f) or 1)
+            elif f == "estimated_delivery":
+                old_val = cur.get(f)
+                if item.get("status") == "delivered":
+                    new_val = None
+                elif new_val is None:
+                    new_val = old_val
+            elif f in coalesce_fields:
+                old_val = cur.get(f)
+                if new_val is None:
+                    new_val = old_val
+            elif f == "order_date":
+                old_val = cur.get(f)
+                if new_val and old_val:
+                    new_val = min(old_val, new_val)
+            elif f == "last_update_date":
+                old_val = cur.get(f)
+                if new_val and old_val:
+                    new_val = max(old_val, new_val)
             else:
                 old_val = cur.get(f)
             if new_val != old_val:
@@ -176,7 +205,10 @@ def upsert_orders(
       tracking_url = COALESCE(excluded.tracking_url, orders.tracking_url),
       order_date = MIN(orders.order_date, excluded.order_date),
       last_update_date = MAX(orders.last_update_date, excluded.last_update_date),
-      estimated_delivery = COALESCE(excluded.estimated_delivery, orders.estimated_delivery),
+      estimated_delivery = CASE
+        WHEN excluded.status = 'delivered' THEN NULL
+        ELSE COALESCE(excluded.estimated_delivery, orders.estimated_delivery)
+      END,
       delivered_date = COALESCE(excluded.delivered_date, orders.delivered_date),
       total_amount = COALESCE(excluded.total_amount, orders.total_amount),
       image_url = COALESCE(excluded.image_url, orders.image_url),

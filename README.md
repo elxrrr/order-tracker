@@ -141,10 +141,10 @@ Open your Worker URL in **Safari on iPhone**, sign in with your One-Time PIN, an
 
 ### 6. Automatic Background Sync on macOS (Optional)
 
-You can let your Mac run incremental delta syncs automatically in the background via `launchd` (every 2 hours by default while your Mac is awake) and view/toggle it in **System Settings -> General -> Login Items & Extensions -> Allow in the Background**:
+You can let your Mac run incremental delta syncs automatically in the background via `launchd` (every 30 minutes by default while your Mac is awake; idle checks with no order changes skip pushing to Cloudflare for 0 D1 writes) and view/toggle it in **System Settings -> General -> Login Items & Extensions -> Allow in the Background**:
 
 ```bash
-# Install & start background sync every 2 hours (customize with --interval SECONDS, min 300)
+# Install & start background sync every 30 minutes (customize with --interval SECONDS, min 300)
 python3 -m sync.launchd_setup install
 
 # Check LaunchAgent status and inspect recent data/sync.log output

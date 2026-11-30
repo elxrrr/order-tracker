@@ -1111,9 +1111,38 @@ class StorageAndServerTests(unittest.TestCase):
         updated_order["status"] = "shipped"
         updated_order["carrier"] = "DPD"
         updated_order["tracking_number"] = "15509988776655"
+        updated_order["estimated_delivery"] = "Tomorrow"
         new_order = dict(base_order, id="ord-diff-2", order_number="W101")
         changed_ids = [o["id"] for o in diff_changed_orders(self.conn, [dict(base_order), updated_order, new_order])]
         self.assertEqual(changed_ids, ["ord-diff-1", "ord-diff-2"])
+
+        # Delivering an order with an existing estimated_delivery clears ETA in SQLite and avoids phantom diffs
+        upsert_orders(self.conn, [updated_order], ["alice@example.com"], full_sync=False)
+        delivered_order = dict(updated_order, status="delivered", estimated_delivery=None, delivered_date="2026-11-30")
+        self.assertEqual([o["id"] for o in diff_changed_orders(self.conn, [delivered_order])], ["ord-diff-1"])
+        upsert_orders(self.conn, [delivered_order], ["alice@example.com"], full_sync=False)
+        row_eta = self.conn.execute("SELECT estimated_delivery FROM orders WHERE id = ?", ("ord-diff-1",)).fetchone()[0]
+        self.assertIsNone(row_eta)
+        # Re-checking with None on COALESCE fields must not report phantom changes
+        partial_order = dict(delivered_order, total_amount=None, carrier=None, order_date="2026-11-29")
+        self.assertEqual(diff_changed_orders(self.conn, [partial_order]), [])
+
+        # sync_orders --push skips push_to_worker when delta diff is empty
+        with (
+            patch("sync.sync_orders.get_gmail_accounts", return_value=["alice@example.com"]),
+            patch("sync.sync_orders.get_icloud_account", return_value=""),
+            patch("sync.sync_orders.fetch_gmail_events", return_value=[]),
+            patch("sync.sync_orders.merge_events", return_value=[dict(partial_order)]),
+            patch("sync.sync_orders.DEFAULT_DB_PATH", Path(self.tmp.name) / "empty_push.sqlite"),
+            patch("sync.sync_orders.push_to_worker") as mock_push,
+        ):
+            init_db(Path(self.tmp.name) / "empty_push.sqlite").close()
+            import sync.sync_orders as sync_orders_mod
+            upsert_conn = init_db(Path(self.tmp.name) / "empty_push.sqlite")
+            upsert_orders(upsert_conn, [delivered_order], ["alice@example.com"], full_sync=False)
+            upsert_conn.close()
+            self.assertEqual(sync_orders_mod.main(["--accounts", "gmail", "--push"]), 0)
+            mock_push.assert_not_called()
 
     def test_gmail_imap_helpers_mocked_sync_and_missing_creds_hint(self) -> None:
         self.assertEqual(_quote_imap_string('a "b" \\ c'), '"a \\"b\\" \\\\ c"')
@@ -1328,6 +1357,9 @@ class StorageAndServerTests(unittest.TestCase):
 
     def test_launchd_plist_builder_and_log_trimming(self) -> None:
         fake_root = Path(self.tmp.name) / "order-tracker"
+        default_plist = build_plist_dict(fake_root, "/usr/bin/python3")
+        self.assertEqual(default_plist["StartInterval"], 1800)
+
         plist_dict = build_plist_dict(fake_root, "/usr/bin/python3", interval_seconds=7200)
         self.assertEqual(plist_dict["Label"], LAUNCHD_LABEL)
         self.assertEqual(plist_dict["StartInterval"], 7200)
