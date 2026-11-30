@@ -316,6 +316,10 @@ def _xgm_id_to_hex(raw_int_str: str) -> str:
     return f"{int(raw_int_str):016x}"
 
 
+class _MissingGmailCredentialsError(RuntimeError):
+    """Raised when neither Keychain App Password nor CLI credentials exist for a Gmail account."""
+
+
 def _run_gmail(account: str, args: list[str], retries: int = 4) -> str:
     backoffs = [20, 45, 65, 75]
     for attempt in range(retries + 1):
@@ -328,7 +332,7 @@ def _run_gmail(account: str, args: list[str], retries: int = 4) -> str:
                 check=False,
             )
         except FileNotFoundError as exc:
-            raise RuntimeError(
+            raise _MissingGmailCredentialsError(
                 f"No App Password in macOS Keychain for {account} and 'gmail' CLI was not found. "
                 f'Store a Google App Password with: security add-generic-password -U -s {GMAIL_KEYCHAIN_SERVICE} -a "{account}" -w'
             ) from exc
@@ -342,7 +346,7 @@ def _run_gmail(account: str, args: list[str], retries: int = 4) -> str:
             time.sleep(wait_s)
             continue
         if "no credentials found" in err or "failed to obtain credentials" in err:
-            raise RuntimeError(
+            raise _MissingGmailCredentialsError(
                 f"No credentials available for {account}. "
                 f'Store a Google App Password in macOS Keychain with: '
                 f'security add-generic-password -U -s {GMAIL_KEYCHAIN_SERVICE} -a "{account}" -w'
@@ -587,14 +591,20 @@ def fetch_gmail_events(
             lookback_days, is_full = get_sync_lookback_days(conn, account, max_days=days, full=full)
             app_password = get_gmail_app_password(account)
             mode_label = "full" if is_full else "delta"
+            live_synced = True
             if app_password:
                 print(f"[gmail] {account}: {mode_label} sync via IMAP ({lookback_days}d window)")
                 _sync_gmail_account_imap(conn, account, app_password, lookback_days)
             else:
                 print(f"[gmail] {account}: {mode_label} sync via CLI ({lookback_days}d window)")
-                _sync_gmail_account_cli(conn, account, lookback_days)
+                try:
+                    _sync_gmail_account_cli(conn, account, lookback_days)
+                except _MissingGmailCredentialsError as exc:
+                    live_synced = False
+                    print(f"[gmail] Skipping live fetch for {account}: {exc} (using cached emails).")
 
-            record_sync_watermark(conn, account, full=is_full)
+            if live_synced:
+                record_sync_watermark(conn, account, full=is_full)
 
             rows = conn.execute(
                 """

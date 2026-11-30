@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import os
 import plistlib
@@ -1268,8 +1270,34 @@ class StorageAndServerTests(unittest.TestCase):
         finally:
             check_conn.close()
 
-        # Verify helpful Keychain error when no App Password & CLI lacks credentials
+        # Verify graceful per-account fallback when no App Password & CLI lacks credentials:
+        # warns clearly mentioning Keychain service, keeps watermark unset, and preserves cached emails.
         missing_cache = Path(self.tmp.name) / "missing_creds.sqlite"
+        mconn = _open_cache(missing_cache)
+        mconn.execute(
+            """
+            INSERT INTO cached_emails (
+                account, message_id, thread_id, from_header, subject, date_header,
+                internal_ms, plain_body, html_body, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "missing@example.com",
+                "m-cached-1",
+                "t-cached-1",
+                "Shop <orders@shop.com>",
+                "Your Shop order #MC-9 is confirmed",
+                recent_rfc2822,
+                str(int(now_dt.timestamp() * 1000)),
+                "Order #MC-9\nItems ordered\nCached Scarf",
+                "",
+                now_dt.isoformat(),
+            ),
+        )
+        mconn.commit()
+        mconn.close()
+
+        warn_buf = io.StringIO()
         with (
             patch.dict(os.environ, {"GMAIL_APP_PASSWORD": ""}, clear=False),
             patch(
@@ -1279,10 +1307,24 @@ class StorageAndServerTests(unittest.TestCase):
                     subprocess.CompletedProcess(["gmail"], 1, "", "failed to obtain credentials: no credentials found"),
                 ],
             ),
+            contextlib.redirect_stdout(warn_buf),
         ):
-            with self.assertRaises(RuntimeError) as ctx:
-                fetch_gmail_events(["missing@example.com"], days=7, cache_path=missing_cache)
-        self.assertIn("order-tracker-gmail", str(ctx.exception))
+            fallback_events = fetch_gmail_events(["missing@example.com"], days=30, cache_path=missing_cache)
+
+        self.assertIn("order-tracker-gmail", warn_buf.getvalue())
+        self.assertIn("using cached emails", warn_buf.getvalue())
+        self.assertEqual(len(fallback_events), 1)
+        self.assertEqual(fallback_events[0].order_number, "MC-9")
+
+        wconn = _open_cache(missing_cache)
+        try:
+            row = wconn.execute(
+                "SELECT last_synced_at FROM sync_watermarks WHERE account = ?",
+                ("missing@example.com",),
+            ).fetchone()
+            self.assertIsNone(row)
+        finally:
+            wconn.close()
 
     def test_launchd_plist_builder_and_log_trimming(self) -> None:
         fake_root = Path(self.tmp.name) / "order-tracker"
