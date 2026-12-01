@@ -61,11 +61,11 @@ This app is designed to run for **\$0/month** on Cloudflare's permanent Free pla
 
 | Service | Free Tier Limit | Built-In App Protection |
 | --- | --- | --- |
-| **Workers Free** | 100,000 requests/day **hard cap** (no overage billing) | `READ_BURST_LIMIT = 60/min`, `PATCH_BURST_LIMIT = 30/min`, `5s` client refresh debounce |
-| **D1 Free** | 5M rows read/day, 100k rows written/day, 5 GB storage (hard daily caps at `00:00 UTC`) | `SYNC_COOLDOWN_SECONDS = 60`, `MAX_SYNCS_PER_DAY = 48`, `MAX_ORDERS_PER_SYNC = 1000`, `MAX_SYNC_BYTES = 1 MB` |
+| **Workers Free** | 100,000 requests/day **hard cap** (shared across account) | `MAX_DAILY_API_REQUESTS = 2,500/day`, `READ_BURST_LIMIT = 45/min`, `PATCH_BURST_LIMIT = 20/min`, `PAGE_BURST_LIMIT = 30/min`, `5s` client refresh debounce |
+| **D1 Free** | 5M rows read/day, 100k rows written/day, 5 GB storage (hard daily caps at `00:00 UTC`) | Persisted `daily_quota` hard cutoffs: `MAX_DAILY_D1_WRITES = 25,000`, `MAX_DAILY_D1_READS = 1,200,000`, `MAX_DAILY_WRITE_OPS = 300`, `SYNC_COOLDOWN_SECONDS = 120`, `MAX_SYNCS_PER_DAY = 24`, `MAX_ORDERS_PER_SYNC = 1,000`, `MAX_TOTAL_ORDERS = 1,500`, `MAX_SYNC_BYTES = 1 MB` |
 | **Zero Trust Free** | Up to 50 users permanently free (extra seats blocked unless manually upgraded) | Locked to `1` single email (`ALLOWED_EMAIL`) |
 
-If a rate limit or cooldown triggers, the Worker returns HTTP `429` (`Retry-After`) with zero D1 writes, and the UI gracefully falls back to your cached orders with a cooldown banner instead of retrying in a loop.
+If any daily quota or burst rate limit triggers, the Worker returns HTTP `429` (`Retry-After`) before touching data, `/api/usage` reports live daily counters, and the UI gracefully falls back to your cached orders with a cooldown banner instead of retrying in a loop.
 
 ---
 
@@ -139,9 +139,32 @@ python3 -m unittest discover -s tests -v
 
 Open your Worker URL in **Safari on iPhone**, sign in with your One-Time PIN, and optionally tap **Share -> Add to Home Screen** for standalone PWA mode.
 
-### 6. Automatic Background Sync on macOS (Optional)
+### 6. Cloud-Native Tap-to-Sync on Cloudflare Free (Recommended, Zero Mac Required)
 
-You can let your Mac run incremental delta syncs automatically in the background via `launchd` (every 60 minutes by default while your Mac is awake; idle checks with no order changes skip pushing to Cloudflare for 0 D1 writes) and view/toggle it in **System Settings -> General -> Login Items & Extensions -> Allow in the Background**:
+Instead of relying on your Mac being turned on, the Cloudflare Worker can connect directly to Gmail and iCloud Mail over IMAPS (`cloudflare:sockets` on port `993`) when you tap the refresh button in the iPhone app — using **zero Cron Triggers** and keeping all credentials encrypted as Worker secrets:
+
+```bash
+cd worker
+# Create D1 tables including seen_emails
+npx wrangler d1 execute order-tracker-db --remote --file=schema.sql
+
+# Store encrypted IMAP app passwords JSON as a Cloudflare Worker Secret
+npx wrangler secret put IMAP_ACCOUNTS_JSON
+```
+
+Example `IMAP_ACCOUNTS_JSON` payload:
+```json
+[
+  {"email": "you@icloud.com", "host": "imap.mail.me.com", "port": 993, "mode": "icloud", "password": "xxxx-xxxx-xxxx-xxxx"},
+  {"email": "you@gmail.com", "host": "imap.gmail.com", "port": 993, "mode": "gmail", "password": "xxxxxxxxxxxxxxxx"}
+]
+```
+
+*(Need a full 6-month historical backfill? Run the optional local Mac script below with `--full --push` anytime.)*
+
+### 7. Optional: Mac Background Sync via `launchd`
+
+If you prefer running scheduled syncs locally from macOS instead (every 60 minutes while awake; idle checks with no order changes skip pushing to Cloudflare for 0 D1 writes), manage it in Terminal or toggle it in **System Settings -> General -> Login Items & Extensions -> Allow in the Background**:
 
 ```bash
 # Install & start background sync every 60 minutes (customize with --interval SECONDS, min 300)
@@ -157,4 +180,4 @@ python3 -m sync.launchd_setup run
 python3 -m sync.launchd_setup uninstall
 ```
 
-All run output is saved locally to gitignored `data/sync.log` (automatically trimmed once it exceeds 512 KB).
+All local run output is saved to gitignored `data/sync.log` (automatically trimmed once it exceeds 512 KB).

@@ -909,13 +909,23 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(get_all_user_emails(cfg_file), {"alice@icloud.example", "alice@example.com", "shopper@example.com"})
 
         worker_src = (Path(__file__).resolve().parent.parent / "worker" / "src" / "index.js").read_text(encoding="utf-8")
+        schema_src = (Path(__file__).resolve().parent.parent / "worker" / "schema.sql").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS daily_quota", schema_src)
+        self.assertIn("CREATE TABLE IF NOT EXISTS seen_emails", schema_src)
         for marker in (
             "SYNC_COOLDOWN_SECONDS",
             "MAX_SYNCS_PER_DAY",
+            "MAX_TOTAL_ORDERS",
+            "MAX_DAILY_API_REQUESTS",
+            "MAX_DAILY_D1_WRITES",
+            "MAX_DAILY_D1_READS",
             "READ_BURST_LIMIT",
             "PATCH_BURST_LIMIT",
+            "PAGE_BURST_LIMIT",
             "MANUAL_REFRESH_COOLDOWN_MS",
             "Cooldown active",
+            "/api/usage",
+            "/api/cloud-sync",
             "APP_HTML_TEMPLATE",
         ):
             self.assertIn(marker, worker_src)
@@ -925,7 +935,8 @@ class StorageAndServerTests(unittest.TestCase):
             root / "README.md",
             root / "config.example.json",
             root / "worker" / "wrangler.example.jsonc",
-            root / "worker" / "src" / "index.js",
+            root / "worker" / "schema.sql",
+            *sorted((root / "worker" / "src").glob("*.js")),
             *sorted((root / "sync").glob("*.py")),
             *sorted((root / "tests").glob("*.py")),
         ]
@@ -1443,6 +1454,183 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(m["status"], "delivered")
         self.assertEqual(m["delivered_date"], "2026-11-25")
         self.assertEqual(m["title"], "Premium Ancestry + Health Membership")
+
+    def test_worker_cloud_sync_js_modules_and_parser_parity(self) -> None:
+        import re as _re
+
+        jsc_bin = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+        if not Path(jsc_bin).exists():
+            self.skipTest("macOS jsc not present")
+
+        worker_dir = Path(__file__).resolve().parent.parent / "worker" / "src"
+        imap_src = (worker_dir / "imap.js").read_text(encoding="utf-8")
+        parser_src = (worker_dir / "parser.js").read_text(encoding="utf-8")
+        cloud_src = (worker_dir / "cloud_sync.js").read_text(encoding="utf-8")
+        index_html = str(load_worker_assets()["html"])
+
+        def _strip_esm(src: str) -> str:
+            s = _re.sub(r"^\s*import\s+[^;]+;\s*$", "", src, flags=_re.M)
+            s = _re.sub(r"\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|default\b)", "", s)
+            return s
+
+        start = index_html.index("<script>") + len("<script>")
+        end = index_html.index("</script>", start)
+        ui_js = "function _uiSyntaxCheck() {\n" + index_html[start:end] + "\n}\n"
+
+        # Syntax check index.js <script> and combined cloud_sync + dependencies
+        bundle_src = "\n".join([_strip_esm(imap_src), _strip_esm(parser_src), _strip_esm(cloud_src)])
+        for label, src in (("ui", ui_js), ("cloud_sync_bundle", bundle_src)):
+            tmp_js = Path(self.tmp.name) / f"{label}.js"
+            tmp_js.write_text(src, encoding="utf-8")
+            res = subprocess.run([jsc_bin, str(tmp_js)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, f"{label} syntax failed: {res.stderr or res.stdout}")
+
+        expected_xgm_hex = f"{1853057491234567890:016x}"
+        b64_utf8_msg = base64.b64encode("Items ordered\nCanvas Tote Bag\nOrder total: £24.50".encode("utf-8")).decode("ascii")
+        # Minimal Web API shims for standalone macOS jsc (Workers V8 provides these natively)
+        jsc_shims = """
+        if (typeof TextEncoder === "undefined") {
+          globalThis.TextEncoder = class {
+            encode(str) {
+              var utf8 = unescape(encodeURIComponent(String(str)));
+              var out = new Uint8Array(utf8.length);
+              for (var i = 0; i < utf8.length; i++) out[i] = utf8.charCodeAt(i);
+              return out;
+            }
+          };
+        }
+        if (typeof TextDecoder === "undefined") {
+          globalThis.TextDecoder = class {
+            constructor(enc) { this.enc = String(enc || "utf-8").toLowerCase(); }
+            decode(bytes) {
+              var s = "";
+              for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+              if (this.enc === "iso-8859-1" || this.enc === "latin1") return s;
+              try { return decodeURIComponent(escape(s)); } catch (_) { return s; }
+            }
+          };
+        }
+        if (typeof URL === "undefined") {
+          globalThis.URL = class {
+            constructor(raw) {
+              var m = String(raw).match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)?\\/\\/([^/?#]*)([^?#]*)(\\?[^#]*)?(#.*)?$/);
+              if (!m) throw new Error("Invalid URL");
+              this.protocol = m[1] || "";
+              this.hostname = (m[2] || "").split(":")[0];
+              this.pathname = m[3] || "/";
+              this.search = m[4] || "";
+              var qs = this.search.slice(1);
+              var map = {};
+              if (qs) {
+                qs.split("&").forEach(function (kv) {
+                  var parts = kv.split("=");
+                  if (parts[0]) map[decodeURIComponent(parts[0])] = decodeURIComponent(parts.slice(1).join("="));
+                });
+              }
+              this.searchParams = { get: function (k) { return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : null; } };
+            }
+            toString() { return this.protocol + "//" + this.hostname + this.pathname + this.search; }
+          };
+        }
+        """
+        # Behavioral parity test in jsc for imap.js + parser.js
+        harness = "\n".join(
+            [
+                jsc_shims,
+                _strip_esm(imap_src),
+                _strip_esm(parser_src),
+                f"""
+                function assertEq(a, b, msg) {{
+                  if (a !== b) throw new Error((msg || "assertEq") + ": expected " + JSON.stringify(b) + ", got " + JSON.stringify(a));
+                }}
+                assertEq(xgmIdToHex("1853057491234567890"), "{expected_xgm_hex}", "xgmIdToHex");
+                assertEq(decodeMimeHeader("=?UTF-8?Q?Your_ASOS_order_=C2=A324.50?="), "Your ASOS order £24.50", "decodeMimeHeader Q");
+                assertEq(decodeMimeHeader("=?UTF-8?B?Um95YWwgTWFpbCDwn5Om?="), "Royal Mail 📦", "decodeMimeHeader B");
+                assertEq(sanitizePrivacy("10 Road SW1A 1AA card ending in 4242 +44 7700 900123"), "10 Road card", "sanitizePrivacy");
+                assertEq(
+                  buildCanonicalTrackingUrl("Royal Mail", "ZK547519945GB", "https://www.royalmail.com/track-your-item"),
+                  "https://www.royalmail.com/track-your-item#/tracking-results/ZK547519945GB",
+                  "Royal Mail canonical URL"
+                );
+                assertEq(
+                  buildCanonicalTrackingUrl("PostNL", "3SEXAMPLE123456", null),
+                  "https://www.internationalparceltracking.com/#/search?barcode=3SEXAMPLE123456",
+                  "PostNL canonical URL"
+                );
+
+                const promoEv = parseOrderEmail({{
+                  account: "alice@example.com",
+                  messageId: "p1",
+                  threadId: "p1",
+                  fromHeader: "Shop <promo@shop.com>",
+                  subject: "Black Friday: 20% off your order!",
+                  dateHeader: "Sat, 28 Nov 2026 12:00:00 +0000",
+                  plainBody: "Minimum order value £30",
+                }});
+                assertEq(promoEv, null, "Reject promo noise");
+
+                const relayEv = parseOrderEmail({{
+                  account: "alice@example.com",
+                  messageId: "r1",
+                  threadId: "r1",
+                  fromHeader: "Relay <notifications@relaytech.co>",
+                  subject: "Your parcel has been delivered",
+                  dateHeader: "Fri, 12 Jun 2026 13:22:00 +0000",
+                  htmlBody: "<p>Enjoy your ASOS order !</p><p>Tracking no: RELR548X9TMJ</p>",
+                }});
+                assertEq(relayEv && relayEv.retailer, "ASOS", "Relay ASOS retailer");
+                assertEq(relayEv && relayEv.carrier, "Relay", "Relay carrier");
+                assertEq(relayEv && relayEv.status, "delivered", "Relay delivered");
+                assertEq(relayEv && relayEv.tracking_number, "RELR548X9TMJ", "Relay tracking");
+
+                const kitEv = parseOrderEmail({{
+                  account: "alice@example.com",
+                  messageId: "k1",
+                  threadId: "k1",
+                  fromHeader: "23andMe <donotreply@23andme.com>",
+                  subject: "Your kit has been registered",
+                  dateHeader: "Wed, 25 Nov 2026 14:23:34 +0000",
+                  plainBody: "You have successfully registered your kit.",
+                }});
+                assertEq(kitEv && kitEv.status, "delivered", "Kit registered -> delivered");
+
+                const rawMime = [
+                  "From: Shop <orders@shop.com>",
+                  "Subject: =?UTF-8?Q?Order_#AB-99_confirmed?=",
+                  "Date: Sun, 29 Nov 2026 12:00:00 +0000",
+                  "MIME-Version: 1.0",
+                  'Content-Type: multipart/alternative; boundary="bnd123"',
+                  "",
+                  "--bnd123",
+                  "Content-Type: text/plain; charset=utf-8",
+                  "Content-Transfer-Encoding: base64",
+                  "",
+                  "{b64_utf8_msg}",
+                  "--bnd123--",
+                ].join("\\r\\n");
+                const parsedMime = parseRawEmail(rawMime);
+                assertEq(parsedMime.subject, "Order #AB-99 confirmed", "MIME multipart subject");
+                const mimeEv = parseOrderEmail({{
+                  account: "alice@example.com",
+                  messageId: "m1",
+                  threadId: "m1",
+                  fromHeader: parsedMime.from,
+                  subject: parsedMime.subject,
+                  dateHeader: parsedMime.date,
+                  plainBody: parsedMime.plainBody,
+                  htmlBody: parsedMime.htmlBody,
+                }});
+                assertEq(mimeEv && mimeEv.order_number, "AB-99", "Parsed order number from MIME");
+                assertEq(mimeEv && mimeEv.title, "Canvas Tote Bag", "Parsed title from MIME");
+                print("JSC_PARITY_OK");
+                """,
+            ]
+        )
+        parity_file = Path(self.tmp.name) / "parity_test.js"
+        parity_file.write_text(harness, encoding="utf-8")
+        res = subprocess.run([jsc_bin, str(parity_file)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"jsc parity test failed: {res.stderr or res.stdout}")
+        self.assertIn("JSC_PARITY_OK", res.stdout)
 
 
 if __name__ == "__main__":

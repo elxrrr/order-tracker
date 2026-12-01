@@ -36,3 +36,22 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   open_count INTEGER NOT NULL,
   past_2m_count INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS daily_quota (
+  utc_day TEXT PRIMARY KEY,
+  api_requests INTEGER NOT NULL DEFAULT 0,
+  sync_runs INTEGER NOT NULL DEFAULT 0,
+  write_ops INTEGER NOT NULL DEFAULT 0,
+  rows_written INTEGER NOT NULL DEFAULT 0,
+  rows_read INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seen_emails (
+  account TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  seen_at TEXT NOT NULL,
+  PRIMARY KEY (account, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_seen_emails_seen_at ON seen_emails(seen_at);
