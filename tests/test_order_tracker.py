@@ -1632,6 +1632,209 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"jsc parity test failed: {res.stderr or res.stdout}")
         self.assertIn("JSC_PARITY_OK", res.stdout)
 
+    def test_worker_ui_refresh_button_calls_cloud_sync(self) -> None:
+        jsc_bin = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+        if not Path(jsc_bin).exists():
+            self.skipTest("macOS jsc not present")
+
+        import re as _re
+
+        raw_html = str(load_worker_assets()["html"])
+        sample_accounts = [
+            {"email": "a@icloud.com", "label": "iCloud", "color": "#3b82f6"},
+            {"email": "b@gmail.com", "label": "GmailB", "color": "#af52de"},
+            {"email": "c@gmail.com", "label": "GmailC", "color": "#30d158"},
+        ]
+        rendered_html = _re.sub(
+            r"var CONFIGURED_ACCOUNTS = .*?;",
+            lambda _: "var CONFIGURED_ACCOUNTS = " + json.dumps(sample_accounts).replace("<", "\\u003c") + ";",
+            raw_html,
+            count=1,
+        )
+        start = rendered_html.rindex("<script>") + len("<script>")
+        end = rendered_html.index("</script>", start)
+        ui_script = rendered_html[start:end]
+
+        harness = """
+        var __elements = Object.create(null);
+        var __toasts = [];
+        function makeMockEl(id) {
+          var clsSet = new Set();
+          var attrs = Object.create(null);
+          var listeners = Object.create(null);
+          var node = {
+            id: id || "",
+            children: [],
+            parentNode: null,
+            style: {},
+            value: "",
+            _textContent: "",
+            attrs: attrs,
+            listeners: listeners,
+            classList: {
+              add: function (c) { clsSet.add(c); },
+              remove: function (c) { clsSet.delete(c); },
+              contains: function (c) { return clsSet.has(c); },
+              toggle: function (c, f) {
+                if (f === undefined) {
+                  if (clsSet.has(c)) clsSet.delete(c); else clsSet.add(c);
+                } else if (f) clsSet.add(c); else clsSet.delete(c);
+              }
+            },
+            setAttribute: function (k, v) { attrs[k] = String(v); },
+            getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+            appendChild: function (child) { child.parentNode = node; node.children.push(child); return child; },
+            removeChild: function (child) {
+              var i = node.children.indexOf(child);
+              if (i !== -1) node.children.splice(i, 1);
+              child.parentNode = null;
+              return child;
+            },
+            querySelector: function () { return null; },
+            closest: function () { return null; },
+            addEventListener: function (ev, fn) {
+              if (!listeners[ev]) listeners[ev] = [];
+              listeners[ev].push(fn);
+            },
+            dispatchEvent: function (ev) {
+              (listeners[ev.type] || []).forEach(function (fn) { fn(ev); });
+            }
+          };
+          Object.defineProperty(node, "firstChild", { get: function () { return node.children[0] || null; } });
+          Object.defineProperty(node, "textContent", {
+            get: function () { return node._textContent; },
+            set: function (v) {
+              node._textContent = String(v);
+              if (id === "toast" && v) __toasts.push(String(v));
+            }
+          });
+          return node;
+        }
+        function getEl(id) {
+          if (!__elements[id]) __elements[id] = makeMockEl(id);
+          return __elements[id];
+        }
+        var __docEl = makeMockEl("html");
+        var __bodyEl = makeMockEl("body");
+        globalThis.document = {
+          documentElement: __docEl,
+          body: __bodyEl,
+          getElementById: getEl,
+          querySelectorAll: function () { return []; },
+          addEventListener: function () {},
+          createElement: function (tag) { return makeMockEl(tag); },
+          createTextNode: function (txt) { return { nodeType: 3, textContent: String(txt), parentNode: null }; }
+        };
+        globalThis.window = {
+          scrollY: 0,
+          pageYOffset: 0,
+          addEventListener: function () {},
+          scrollTo: function () {},
+          matchMedia: function () { return { matches: false, addEventListener: function () {} }; }
+        };
+        var __ls = Object.create(null);
+        globalThis.localStorage = {
+          getItem: function (k) { return Object.prototype.hasOwnProperty.call(__ls, k) ? __ls[k] : null; },
+          setItem: function (k, v) { __ls[k] = String(v); }
+        };
+        globalThis.setTimeout = function () { return 1; };
+        globalThis.clearTimeout = function () {};
+        globalThis.URLSearchParams = class {
+          constructor(obj) { this.obj = obj || {}; }
+          toString() {
+            return Object.keys(this.obj).map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(this.obj[k])).join("&");
+          }
+        };
+        var __cloudCalls = [];
+        var __ordersCalls = [];
+        var __holdFirstSyncResolve = null;
+        globalThis.fetch = function (url, opts) {
+          if (String(url).indexOf("/api/cloud-sync") === 0) {
+            var body = JSON.parse((opts && opts.body) || "{}");
+            __cloudCalls.push(body);
+            if (__cloudCalls.length === 1) {
+              return new Promise(function (resolve) {
+                __holdFirstSyncResolve = function () {
+                  resolve({
+                    ok: true,
+                    status: 200,
+                    json: function () { return Promise.resolve({ ok: true, upserted: 1, remaining: 0 }); }
+                  });
+                };
+              });
+            }
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: function () { return Promise.resolve({ ok: true, upserted: 0, remaining: 0 }); }
+            });
+          }
+          __ordersCalls.push(String(url));
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: function () {
+              return Promise.resolve({
+                orders: [],
+                counts: { open: 0, past_2m: 0, past_6m: 0, archived: 0 },
+                last_sync: { synced_at: "2026-12-02T12:00:00Z" }
+              });
+            }
+          });
+        };
+        """ + "\n" + ui_script + "\n" + """
+        (async function () {
+          await Promise.resolve();
+          await Promise.resolve();
+          var initialOrdersCalls = __ordersCalls.length;
+          if (initialOrdersCalls < 1) throw new Error("Expected initial loadOrders call");
+
+          var refreshBtn = getEl("refreshBtn");
+          refreshBtn.dispatchEvent({ type: "click" });
+          if (!refreshBtn.classList.contains("spinning")) {
+            throw new Error("Expected refreshBtn to spin immediately after first click");
+          }
+          if (__cloudCalls.length !== 1) {
+            throw new Error("Expected first /api/cloud-sync call to start, got " + __cloudCalls.length);
+          }
+
+          // Second click while sync is still in flight must say Syncing inboxes, not cooldown
+          refreshBtn.dispatchEvent({ type: "click" });
+          if (__toasts[__toasts.length - 1] !== "Syncing inboxes\u2026") {
+            throw new Error("Expected in-progress toast on second click, got " + JSON.stringify(__toasts));
+          }
+
+          // Release first in-flight cloud sync and wait for all 3 inboxes + reload
+          __holdFirstSyncResolve();
+          for (var i = 0; i < 30; i++) await Promise.resolve();
+
+          if (__cloudCalls.length !== 3) {
+            throw new Error("Expected 3 /api/cloud-sync calls, got " + JSON.stringify(__cloudCalls));
+          }
+          if (__cloudCalls[0].account !== "a@icloud.com" || __cloudCalls[0].finalize !== false) {
+            throw new Error("Unexpected 1st cloud-sync payload: " + JSON.stringify(__cloudCalls[0]));
+          }
+          if (__cloudCalls[2].account !== "c@gmail.com" || __cloudCalls[2].finalize !== true) {
+            throw new Error("Unexpected 3rd cloud-sync payload: " + JSON.stringify(__cloudCalls[2]));
+          }
+          if (__ordersCalls.length <= initialOrdersCalls) {
+            throw new Error("Expected loadOrders reload after cloud sync completed");
+          }
+          if (__toasts[__toasts.length - 1] !== "Synced \u00b7 1 updated") {
+            throw new Error("Unexpected final toast: " + JSON.stringify(__toasts));
+          }
+          print("UI_REFRESH_OK");
+        })().catch(function (err) {
+          print("UI_REFRESH_ERR: " + String(err) + "\\n" + (err && err.stack ? err.stack : ""));
+          throw err;
+        });
+        """
+        ui_test_file = Path(self.tmp.name) / "ui_refresh_test.js"
+        ui_test_file.write_text(harness, encoding="utf-8")
+        res = subprocess.run([jsc_bin, str(ui_test_file)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"jsc UI refresh test failed: {res.stderr or res.stdout}")
+        self.assertIn("UI_REFRESH_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

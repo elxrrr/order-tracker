@@ -2666,6 +2666,10 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       });
 
       refreshBtnEl.addEventListener("click", function () {
+        if (isSyncingInboxes) {
+          showToast("Syncing inboxes\u2026");
+          return;
+        }
         var now = Date.now();
         if (now - lastManualRefreshAt < MANUAL_REFRESH_COOLDOWN_MS) {
           showToast("Up to date \u2014 wait a few seconds");
@@ -2678,12 +2682,16 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       var isSyncingInboxes = false;
       async function syncInboxesAndReload() {
         if (isSyncingInboxes) return;
-        var targets = ACCOUNTS_CONFIG.length > 0 ? ACCOUNTS_CONFIG : [{ email: "", label: "Inbox" }];
+        var targets = Array.isArray(CONFIGURED_ACCOUNTS) && CONFIGURED_ACCOUNTS.length > 0
+          ? CONFIGURED_ACCOUNTS
+          : [{ email: "", label: "Inbox" }];
         isSyncingInboxes = true;
         refreshBtnEl.classList.add("spinning");
+        showToast("Syncing " + targets.length + " inbox" + (targets.length === 1 ? "" : "es") + "\u2026");
         var totalUpdated = 0;
         var anyConfigured = false;
         var cooldownHit = false;
+        var retryAfterSec = 0;
         var hadFailure = false;
 
         try {
@@ -2711,6 +2719,10 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
               }
               if (res.status === 429) {
                 cooldownHit = true;
+                try {
+                  var coolBody = await res.json();
+                  retryAfterSec = Math.max(retryAfterSec, Number(coolBody && coolBody.retry_after_seconds ? coolBody.retry_after_seconds : 0));
+                } catch (e) {}
                 keepGoing = false;
                 break;
               }
@@ -2734,11 +2746,13 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
           hadFailure = true;
         } finally {
           isSyncingInboxes = false;
+          lastManualRefreshAt = Date.now();
+          refreshBtnEl.classList.remove("spinning");
         }
 
         await loadOrders();
         if (cooldownHit) {
-          showToast("Cooldown active \u2014 showing cached orders");
+          showToast(retryAfterSec > 0 ? "Synced recently \u2014 try again in " + retryAfterSec + "s" : "Cooldown active \u2014 showing cached orders");
         } else if (anyConfigured && !hadFailure) {
           showToast(totalUpdated > 0 ? "Synced \u00b7 " + totalUpdated + " updated" : "All inboxes up to date");
         } else if (hadFailure) {
