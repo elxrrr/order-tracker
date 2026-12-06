@@ -121,21 +121,11 @@ Example `IMAP_ACCOUNTS_JSON` payload:
 
 ## Project Layout
 
-```text
-order-tracker/
-├── README.md                        # Setup, architecture, and Free Tier guardrails
-├── docs/
-│   ├── app-icon.svg                 # App icon used in README & PWA
-│   ├── screenshot-light.png         # iPhone Light Mode screenshot
-│   ├── screenshot-dark.png          # iPhone Dark Mode screenshot
-│   └── screenshot-detail.png        # Order details sheet screenshot
-└── worker/
-    ├── schema.sql                   # D1 schema (orders, seen_emails, sync_runs, daily_quota)
-    ├── wrangler.example.jsonc       # Example Wrangler configuration & bindings
-    └── src/
-        ├── index.js                 # Worker entrypoint, Access auth, quota guardrails, & UI
-        ├── cloud_sync.js            # Incremental IMAPS sync & D1 order lifecycle merger
-        ├── imap.js                  # Pure JS IMAPS client (cloudflare:sockets) & MIME decoder
-        └── parser.js                # Deterministic order/carrier parser & privacy sanitizer
-```
+- [`worker/schema.sql`](worker/schema.sql) — D1 SQLite schema (`orders`, `seen_emails`, `sync_runs`, `daily_quota`).
+- [`worker/wrangler.example.jsonc`](worker/wrangler.example.jsonc) — Cloudflare Workers & D1 configuration template.
+- [`worker/src/index.js`](worker/src/index.js) — HTTP API, Cloudflare Access validation, rate/quota guards, and self-contained iOS Liquid Glass web UI.
+- [`worker/src/cloud_sync.js`](worker/src/cloud_sync.js) — Incremental IMAPS sync orchestrator and D1 order lifecycle merger.
+- [`worker/src/imap.js`](worker/src/imap.js) — Pure JS IMAPS client (`cloudflare:sockets` on port `993`) and lightweight MIME decoder.
+- [`worker/src/parser.js`](worker/src/parser.js) — Deterministic order/carrier email parser, tracking URL normalizer, and privacy sanitizer.
+- [`docs/app-icon.svg`](docs/app-icon.svg) — App icon used in README & PWA manifest.
 
