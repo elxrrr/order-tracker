@@ -116,3 +116,26 @@ Example `IMAP_ACCOUNTS_JSON` payload:
 1. In **Cloudflare Zero Trust → Access → Applications**, create a **Self-hosted** application covering your Worker domain (`*.workers.dev`).
 2. Add an **Allow** policy with Email = `you@icloud.com` (One-Time PIN).
 3. Open your Worker URL in **Safari on iPhone**, sign in with your One-Time PIN, and optionally tap **Share → Add to Home Screen** for standalone PWA mode.
+
+---
+
+## Project Layout
+
+```text
+order-tracker/
+├── README.md                        # Setup, architecture, and Free Tier guardrails
+├── docs/
+│   ├── app-icon.svg                 # App icon used in README & PWA
+│   ├── screenshot-light.png         # iPhone Light Mode screenshot
+│   ├── screenshot-dark.png          # iPhone Dark Mode screenshot
+│   └── screenshot-detail.png        # Order details sheet screenshot
+└── worker/
+    ├── schema.sql                   # D1 schema (orders, seen_emails, sync_runs, daily_quota)
+    ├── wrangler.example.jsonc       # Example Wrangler configuration & bindings
+    └── src/
+        ├── index.js                 # Worker entrypoint, Access auth, quota guardrails, & UI
+        ├── cloud_sync.js            # Incremental IMAPS sync & D1 order lifecycle merger
+        ├── imap.js                  # Pure JS IMAPS client (cloudflare:sockets) & MIME decoder
+        └── parser.js                # Deterministic order/carrier parser & privacy sanitizer
+```
+
