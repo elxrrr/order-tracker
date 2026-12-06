@@ -1,14 +1,3 @@
-# Runtime SQLite databases & local config
-data/
-*.db
-*.sqlite
-*.sqlite3
-
-# Python caches
-__pycache__/
-*.py[cod]
-.pytest_cache/
-
 # Node / Wrangler artifacts & personal deploy config
 node_modules/
 .wrangler/

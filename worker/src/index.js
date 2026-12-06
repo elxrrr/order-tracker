@@ -4,12 +4,9 @@ const OPEN_STATUSES = ["ordered", "shipped", "out_for_delivery"];
 const PAST_STATUSES = ["delivered", "cancelled", "returned"];
 const ALL_STATUSES = new Set([...OPEN_STATUSES, ...PAST_STATUSES]);
 const PAST_DEFAULT_DAYS = 62;
-const MAX_SYNC_BYTES = 1024 * 1024;
 const MAX_PATCH_BYTES = 16 * 1024;
 const MAX_NOTE_LEN = 200;
-const SYNC_COOLDOWN_SECONDS = 120;
 const MAX_SYNCS_PER_DAY = 24;
-const MAX_ORDERS_PER_SYNC = 1000;
 const MAX_TOTAL_ORDERS = 1500;
 const MAX_SYNC_RUNS_HISTORY = 100;
 const MAX_QUOTA_HISTORY_DAYS = 35;
@@ -70,13 +67,10 @@ function getQuotaLimitsSnapshot() {
   return {
     max_daily_api_requests: MAX_DAILY_API_REQUESTS,
     max_syncs_per_day: MAX_SYNCS_PER_DAY,
-    sync_cooldown_seconds: SYNC_COOLDOWN_SECONDS,
     max_daily_write_ops: MAX_DAILY_WRITE_OPS,
     max_daily_d1_writes: MAX_DAILY_D1_WRITES,
     max_daily_d1_reads: MAX_DAILY_D1_READS,
-    max_orders_per_sync: MAX_ORDERS_PER_SYNC,
     max_total_orders: MAX_TOTAL_ORDERS,
-    max_sync_bytes: MAX_SYNC_BYTES,
   };
 }
 
@@ -326,16 +320,6 @@ function sanitizeItemsJson(rawValue) {
   return JSON.stringify(clean).slice(0, 4096);
 }
 
-async function verifySecret(provided, expected) {
-  if (!provided || !expected) return false;
-  const encoder = new TextEncoder();
-  const [providedHash, expectedHash] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(provided)),
-    crypto.subtle.digest("SHA-256", encoder.encode(expected)),
-  ]);
-  return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
-}
-
 async function requireUserAccess(request, env, ctx) {
   if (env.REQUIRE_ACCESS !== "true") {
     return { ok: true, email: env.ALLOWED_EMAIL || "local-preview" };
@@ -478,253 +462,6 @@ function cleanText(value, maxLen) {
   const trimmed = value.trim();
   if (!trimmed) return null;
   return trimmed.slice(0, maxLen);
-}
-
-async function handleSync(request, env) {
-  const contentLength = Number(request.headers.get("content-length") || "0");
-  if (contentLength > MAX_SYNC_BYTES) {
-    return jsonResponse({ error: "Payload too large" }, 413);
-  }
-  const rawBody = await request.text();
-  if (new TextEncoder().encode(rawBody).byteLength > MAX_SYNC_BYTES) {
-    return jsonResponse({ error: "Payload too large" }, 413);
-  }
-
-  let body;
-  try {
-    body = JSON.parse(rawBody);
-  } catch {
-    return jsonResponse({ error: "Invalid JSON" }, 400);
-  }
-
-  if (!body || !Array.isArray(body.orders)) {
-    return jsonResponse({ error: "Expected orders array" }, 400);
-  }
-  if (body.orders.length > MAX_ORDERS_PER_SYNC) {
-    return jsonResponse({ error: "Too many orders in one sync batch" }, 413);
-  }
-
-  const nowMs = Date.now();
-  let rowsRead = 0;
-  let rowsWritten = 0;
-
-  if (env.DISABLE_QUOTA !== "true") {
-    const quotaGate = await checkDailyQuota(env.DB, {
-      kind: "sync",
-      estimatedWrites: Math.max(50, body.orders.length * 2 + 20),
-      estimatedReads: 2000,
-    });
-    if (!quotaGate.ok) {
-      return jsonResponse(
-        {
-          error: quotaGate.error,
-          retry_after_seconds: quotaGate.retryAfter,
-          quota: quotaGate.quota,
-          limits: getQuotaLimitsSnapshot(),
-        },
-        429,
-        { "Retry-After": String(quotaGate.retryAfter) },
-      );
-    }
-  }
-
-  if (env.DISABLE_COOLDOWN !== "true") {
-    const utcDayStart = new Date(nowMs).toISOString().slice(0, 10) + "T00:00:00";
-    const guardRes = await env.DB.prepare(
-      "SELECT MAX(synced_at) AS last_synced_at, SUM(CASE WHEN synced_at >= ? THEN 1 ELSE 0 END) AS today_count FROM sync_runs",
-    )
-      .bind(utcDayStart)
-      .all();
-    rowsRead += extractD1Meta(guardRes).rowsRead + 1;
-    const guardRow = guardRes?.results?.[0];
-
-    if (guardRow?.last_synced_at) {
-      const lastMs = Date.parse(guardRow.last_synced_at);
-      if (Number.isFinite(lastMs)) {
-        const elapsedSec = (nowMs - lastMs) / 1000;
-        if (elapsedSec >= 0 && elapsedSec < SYNC_COOLDOWN_SECONDS) {
-          const retryAfter = Math.max(1, Math.ceil(SYNC_COOLDOWN_SECONDS - elapsedSec));
-          return jsonResponse(
-            { error: "Sync cooldown active", retry_after_seconds: retryAfter },
-            429,
-            { "Retry-After": String(retryAfter) },
-          );
-        }
-      }
-    }
-
-    if (Number(guardRow?.today_count ?? 0) >= MAX_SYNCS_PER_DAY) {
-      const retryAfter = secondsUntilUtcMidnight(nowMs);
-      return jsonResponse(
-        { error: "Daily free-tier safety sync limit reached", retry_after_seconds: retryAfter },
-        429,
-        { "Retry-After": String(retryAfter) },
-      );
-    }
-  }
-
-  const now = new Date().toISOString();
-  const upsertSql = `
-    INSERT INTO orders (
-      id, account, retailer, order_number, title, status,
-      manual_status, archived, note,
-      carrier, tracking_number, tracking_url,
-      order_date, last_update_date, estimated_delivery, delivered_date,
-      total_amount, image_url, items_json, email_count, last_subject, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      account = excluded.account,
-      retailer = excluded.retailer,
-      order_number = COALESCE(excluded.order_number, orders.order_number),
-      title = excluded.title,
-      status = excluded.status,
-      carrier = COALESCE(excluded.carrier, orders.carrier),
-      tracking_number = COALESCE(excluded.tracking_number, orders.tracking_number),
-      tracking_url = COALESCE(excluded.tracking_url, orders.tracking_url),
-      order_date = MIN(orders.order_date, excluded.order_date),
-      last_update_date = MAX(orders.last_update_date, excluded.last_update_date),
-      estimated_delivery = CASE
-        WHEN excluded.status = 'delivered' THEN NULL
-        ELSE COALESCE(excluded.estimated_delivery, orders.estimated_delivery)
-      END,
-      delivered_date = COALESCE(excluded.delivered_date, orders.delivered_date),
-      total_amount = COALESCE(excluded.total_amount, orders.total_amount),
-      image_url = COALESCE(excluded.image_url, orders.image_url),
-      items_json = COALESCE(excluded.items_json, orders.items_json),
-      email_count = excluded.email_count,
-      last_subject = excluded.last_subject,
-      updated_at = excluded.updated_at
-  `;
-
-  const stmts = [];
-  const upsertedIds = new Set();
-  for (const item of body.orders) {
-    if (!item || typeof item !== "object") continue;
-    const id = cleanText(item.id, 80);
-    const account = cleanText(item.account, 120);
-    const retailer = cleanText(item.retailer, 80);
-    const title = cleanText(item.title, 180);
-    const status = cleanText(item.status, 32);
-    const orderDate = cleanText(item.order_date, 20);
-    const lastUpdate = cleanText(item.last_update_date, 40);
-    if (!id || !account || !retailer || !title || !status || !ALL_STATUSES.has(status) || !orderDate || !lastUpdate) {
-      continue;
-    }
-    const itemsJson = sanitizeItemsJson(item.items_json ?? item.items);
-    const primaryImg = sanitizeImageUrl(item.image_url);
-    upsertedIds.add(id);
-    stmts.push(
-      env.DB.prepare(upsertSql).bind(
-        id,
-        account,
-        retailer,
-        cleanText(item.order_number, 64),
-        title,
-        status,
-        cleanText(item.carrier, 48),
-        cleanText(item.tracking_number, 64),
-        sanitizeHttpUrl(item.tracking_url),
-        orderDate,
-        lastUpdate,
-        cleanText(item.estimated_delivery, 40),
-        cleanText(item.delivered_date, 20),
-        cleanText(item.total_amount, 24),
-        primaryImg,
-        itemsJson,
-        Math.max(1, Number(item.email_count || 1)),
-        cleanText(item.last_subject, 180),
-        now,
-      ),
-    );
-  }
-
-  const syncAccounts = Array.isArray(body.accounts)
-    ? body.accounts.map((a) => cleanText(a, 120)).filter(Boolean).slice(0, 10)
-    : [];
-  const syncAccSet = new Set(syncAccounts);
-
-  const existingInvRes = await env.DB.prepare(
-    "SELECT id, account, manual_status, archived, note FROM orders",
-  ).all();
-  rowsRead += extractD1Meta(existingInvRes).rowsRead;
-  const existingOrderRows = existingInvRes?.results ?? [];
-  const existingIdSet = new Set(existingOrderRows.map((r) => r.id));
-  let newOrderCount = 0;
-  for (const id of upsertedIds) {
-    if (!existingIdSet.has(id)) newOrderCount += 1;
-  }
-  const staleIds =
-    body.full_sync === true && syncAccounts.length > 0
-      ? existingOrderRows
-          .filter(
-            (r) =>
-              syncAccSet.has(r.account) &&
-              r.manual_status === null &&
-              Number(r.archived || 0) === 0 &&
-              r.note === null &&
-              !upsertedIds.has(r.id),
-          )
-          .map((r) => r.id)
-      : [];
-
-  if (existingOrderRows.length + newOrderCount - staleIds.length > MAX_TOTAL_ORDERS) {
-    return jsonResponse({ error: `Order storage limit reached (max ${MAX_TOTAL_ORDERS})` }, 429);
-  }
-
-  for (let i = 0; i < stmts.length; i += 50) {
-    const bRes = await env.DB.batch(stmts.slice(i, i + 50));
-    const m = extractD1Meta(bRes);
-    rowsRead += m.rowsRead;
-    rowsWritten += m.rowsWritten;
-  }
-
-  if (staleIds.length > 0) {
-    const delStmts = [];
-    for (let i = 0; i < staleIds.length; i += 40) {
-      const chunk = staleIds.slice(i, i + 40);
-      const delPh = chunk.map(() => "?").join(",");
-      delStmts.push(env.DB.prepare(`DELETE FROM orders WHERE id IN (${delPh})`).bind(...chunk));
-    }
-    for (let i = 0; i < delStmts.length; i += 50) {
-      const dRes = await env.DB.batch(delStmts.slice(i, i + 50));
-      const m = extractD1Meta(dRes);
-      rowsRead += m.rowsRead;
-      rowsWritten += m.rowsWritten;
-    }
-  }
-
-  const cutoff2m = isoDaysAgoDate(PAST_DEFAULT_DAYS);
-  const meta = await getCountsAndSync(env.DB, cutoff2m);
-  rowsRead += meta.d1Meta.rowsRead;
-  const accountsJson = JSON.stringify(syncAccounts);
-  const cutoffQuotaDay = utcDayKey(nowMs - MAX_QUOTA_HISTORY_DAYS * 86400000);
-  const tailBatch = await env.DB.batch([
-    env.DB.prepare(
-      "INSERT INTO sync_runs (synced_at, accounts_json, upserted_count, open_count, past_2m_count) VALUES (?, ?, ?, ?, ?)",
-    ).bind(now, accountsJson, stmts.length, meta.counts.open, meta.counts.past_2m),
-    env.DB.prepare("DELETE FROM sync_runs WHERE id NOT IN (SELECT id FROM sync_runs ORDER BY id DESC LIMIT ?)").bind(
-      MAX_SYNC_RUNS_HISTORY,
-    ),
-    env.DB.prepare("DELETE FROM daily_quota WHERE utc_day < ?").bind(cutoffQuotaDay),
-  ]);
-  const tailMeta = extractD1Meta(tailBatch);
-  rowsRead += tailMeta.rowsRead;
-  rowsWritten += tailMeta.rowsWritten;
-
-  await recordDailyQuota(env.DB, {
-    apiRequests: 1,
-    syncRuns: 1,
-    rowsWritten,
-    rowsRead,
-  });
-  const updatedQuota = await getTodayQuota(env.DB, utcDayKey(nowMs));
-
-  return jsonResponse({
-    ok: true,
-    upserted: stmts.length,
-    counts: meta.counts,
-    quota: { usage: updatedQuota, limits: getQuotaLimitsSnapshot() },
-  });
 }
 
 async function handlePatchOrder(request, env, orderId) {
@@ -2823,17 +2560,14 @@ export function renderAppHtml(accounts = []) {
   return APP_HTML_TEMPLATE.replace("/*__ACCOUNTS_JSON__*/[]", json);
 }
 
-async function runCloudSyncRequest(request, env, preParsedBody = null) {
-  let body = preParsedBody;
-  if (!body) {
-    body = {};
-    const raw = await request.text();
-    if (raw && raw.trim()) {
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        return jsonResponse({ error: "Invalid JSON" }, 400);
-      }
+async function runCloudSyncRequest(request, env) {
+  let body = {};
+  const raw = await request.text();
+  if (raw && raw.trim()) {
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return jsonResponse({ error: "Invalid JSON" }, 400);
     }
   }
   return handleCloudSync(env, body, {
@@ -2867,33 +2601,6 @@ export default {
         const blocked = await guardEndpoint(env, { bucket: "health", burstLimit: PAGE_BURST_LIMIT });
         if (blocked) return blocked;
         return jsonResponse({ ok: true });
-      }
-
-      if (path === "/api/sync") {
-        if (request.method !== "POST") {
-          return jsonResponse({ error: "Method not allowed" }, 405);
-        }
-        if (env.REQUIRE_ACCESS === "true" && !ctx?.access) {
-          return jsonResponse({ error: "Cloudflare Access required" }, 403);
-        }
-        const providedSecret = request.headers.get("X-Sync-Secret") || "";
-        const validSecret = await verifySecret(providedSecret, env.SYNC_SECRET || "");
-        if (!validSecret) {
-          return jsonResponse({ error: "Unauthorized" }, 401);
-        }
-        const cloneReq = request.clone();
-        let peekBody = null;
-        try {
-          peekBody = JSON.parse(await cloneReq.text());
-        } catch {
-          peekBody = null;
-        }
-        if (peekBody && peekBody.mode === "cloud") {
-          return await runCloudSyncRequest(request, env, peekBody);
-        }
-        const res = await handleSync(request, env);
-        console.log(JSON.stringify({ message: "sync completed", status: res.status }));
-        return res;
       }
 
       const accessCheck = await requireUserAccess(request, env, ctx);
