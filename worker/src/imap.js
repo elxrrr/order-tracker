@@ -3,12 +3,12 @@
 import { connect } from "cloudflare:sockets";
 
 export const GMAIL_SUBJECT_RAW_QUERY =
-  'subject:(order OR shipped OR dispatched OR delivery OR tracking OR parcel OR delivered OR shipment OR arriving OR "on its way" OR "on the way" OR "out for delivery" OR "ready to collect" OR "ready for collection" OR "ready for pickup" OR "we got your" OR "kit has been registered" OR "kit registered") -category:promotions -category:social -from:me';
+  '(subject:(order OR shipped OR dispatched OR delivery OR tracking OR parcel OR delivered OR shipment OR arriving OR "on its way" OR "on the way" OR "out for delivery" OR "ready to collect" OR "ready for collection" OR "ready for pickup" OR "we got your" OR "kit has been registered" OR "kit registered" OR "your receipt") OR from:vinted) -category:promotions -category:social -from:me';
 
 export const ICLOUD_SUBJECT_FILTER_RE =
-  /\b(order|shipped|dispatched|delivery|tracking|parcel|delivered|shipment|arriving|package|on its way|on the way|out for delivery|ready to collect|ready for collection|ready for pickup|we['’]?ve got your|we['’]?re expecting|kit\s+(?:has\s+been\s+)?registered)\b/i;
+  /\b(order|shipped|dispatched|delivery|tracking|parcel|delivered|shipment|arriving|package|on its way|on the way|out for delivery|ready to collect|ready for collection|ready for pickup|we['’]?ve got your|we['’]?re expecting|kit\s+(?:has been\s+)?registered|your receipt|vinted)\b/i;
 
-const MAX_BODY_FETCH_BYTES = 131072;
+const MAX_BODY_FETCH_BYTES = 262144;
 
 export function quoteImap(val) {
   return '"' + String(val ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
@@ -527,8 +527,9 @@ async function fetchIcloudNewEmails({ session, email, lookbackDays, seenIdsSet, 
       const cacheId = `${mailbox}:${uid}`;
       const hdrText = bytesToLatin1(rec.literals[0]);
       const headers = parseHeadersBlock(hdrText);
+      const fromHdr = decodeMimeHeader(headers.from || "");
       const subj = decodeMimeHeader(headers.subject || "");
-      if (ICLOUD_SUBJECT_FILTER_RE.test(subj)) {
+      if (ICLOUD_SUBJECT_FILTER_RE.test(subj) || /\bvinted\b/i.test(fromHdr)) {
         candidateFetches.push({ mailbox, uid, cacheId });
       } else {
         skippedIds.push(cacheId);

@@ -74,6 +74,7 @@ const KNOWN_RETAILER_DOMAINS = {
   "ebay.com": "eBay",
   "vinted.co.uk": "Vinted",
   "vinted.com": "Vinted",
+  "fortnumandmason.com": "Fortnum & Mason",
   "depop.com": "Depop",
   "apple.com": "Apple",
   "zalando.co.uk": "Zalando",
@@ -97,6 +98,9 @@ const RETAILER_ALIASES = {
   "arvato parfumdreams": "Parfumdreams",
   "get the label": "Get the Label",
   lookfantastic: "LOOKFANTASTIC",
+  "fortnum & mason (do not reply)": "Fortnum & Mason",
+  "fortnum's": "Fortnum & Mason",
+  "fortnum’s": "Fortnum & Mason",
   "john lewis & partners": "John Lewis",
   theoutnet: "THE OUTNET",
   "stanley 1913 uk": "Stanley 1913",
@@ -182,6 +186,7 @@ const NOISE_SUBJECT_PATTERNS = [
   /^re:\s/i,
   /^fwd:\s/i,
   /\buber eats\b|\bdeliveroo\b|\bjust eat\b|\bdoordash\b|\bdomino'?s\b/i,
+  /\bnew message from\b|\bfavou?rited your\b|\bmade an offer\b|\boffer accepted\b|\byou sold\b|\bitem sold\b|\bsale completed\b|\bwithdrawal\b|\bpayout\b|\bnew follower\b|\bnew review\b|\bfeedback\b/i,
 ];
 
 const NOISE_BODY_PATTERNS = [
@@ -278,10 +283,10 @@ export function sanitizePrivacy(text) {
 
 export function htmlToTextAndLinks(rawHtml) {
   if (!rawHtml) return { text: "", links: [] };
-  let cleaned = String(rawHtml).slice(0, 98304);
-  cleaned = cleaned
+  let cleaned = String(rawHtml)
     .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(style|script|head|noscript|title)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+    .replace(/<(style|script|head|noscript|title)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .slice(0, 131072);
 
   const links = [];
   const anchorRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
@@ -425,7 +430,7 @@ export function buildCanonicalTrackingUrl(carrier, trackingNumber, rawUrl) {
   return raw;
 }
 
-function detectStatus(subject, text) {
+function detectStatus(subject, text, fromDomain = "") {
   const subj = String(subject || "").toLowerCase();
   const bodyHead = String(text || "").slice(0, 2500).toLowerCase();
 
@@ -471,6 +476,13 @@ function detectStatus(subject, text) {
   ) {
     return { status: "ordered", confidence: 4 };
   }
+  if (
+    /\b(?:your receipt for|receipt for|payment confirmed|thank you for your purchase)\b/.test(
+      subj,
+    )
+  ) {
+    return { status: "ordered", confidence: 4 };
+  }
 
   const head1500 = bodyHead.slice(0, 1500);
   if (/\b(?:order|item|shipment)\s+(?:has been\s+)?cancel+ed\b|\bcancel+ation confirmed\b/.test(bodyHead)) {
@@ -507,6 +519,13 @@ function detectStatus(subject, text) {
   ) {
     return { status: "ordered", confidence: 4 };
   }
+  if (
+    /\b(?:your receipt for|receipt for|payment confirmed|thank you for your purchase)\b/.test(head1500) &&
+    (Boolean(matchDomainMap(fromDomain, KNOWN_RETAILER_DOMAINS)) ||
+      /\btransaction\s*(?:id|number|no\.?|#)|\border\s*(?:id|number|no\.?|#)\b/i.test(head1500))
+  ) {
+    return { status: "ordered", confidence: 4 };
+  }
   if (/\border\s*(?:#|number|no\.?|ref|reference)?\s*[:#]?\s*[a-z0-9_-]{4,}\b/.test(subj)) {
     return { status: "ordered", confidence: 3 };
   }
@@ -517,6 +536,9 @@ function extractOrderNumber(subject, text) {
   const patterns = [
     /\b(?:order\s*,?\s*\(?reference\s+number|order\s+reference\s+number)\s*[:#]?\s*([A-Z0-9][A-Z0-9_-]{3,28})\b/gi,
     /\border\s*(?:number|no\.?|#|ref(?:erence)?)\s*[:#(]?\s*([A-Z0-9][A-Z0-9_-]{3,28})\b/gi,
+    /\btransaction\s*(?:id|number|no\.?|#)\s*[:#]?\s*([A-Z0-9_-]{5,28})\b/gi,
+    /\border\s+id\s*[:#]?\s*([A-Z0-9_-]{5,28})\b/gi,
+    /\b(WEB\d{6,12})\b/g,
     /\border\s+(?:is\s+confirmed\s+)?([A-Z]{2,5}-\d{4}-\d{4,10}|\d{3}-\d{4}-\d{4})\b/gi,
     /\bthanks for your [a-z0-9 &'-]{2,25} order!\s*([A-Z0-9_-]{5,24})\b/gi,
     /\border[,:\s]+#?([A-Z0-9][A-Z0-9_-]{3,28})\b/gi,
@@ -734,10 +756,19 @@ function extractRetailer(displayName, fromDomain, subject, text, carrier) {
 
   if (displayName) {
     let cleaned = displayName.replace(
+      /\(?\s*(?:do\s+not\s+reply|no-?reply)\s*\)?/gi,
+      "",
+    );
+    cleaned = cleaned.replace(
       /\b(?:orders?|customer care|customer service|support|notifications?|no-?reply|team|updates?)\b/gi,
       "",
     );
-    cleaned = cleaned.replace(/\.co\.uk|\.com/gi, "").replace(/\s+/g, " ").trim().replace(/^[ \-|:]+|[ \-|:]+$/g, "");
+    cleaned = cleaned
+      .replace(/\(\s*\)/g, "")
+      .replace(/\.co\.uk|\.com/gi, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[ \-|:]+|[ \-|:]+$/g, "");
     if (cleaned.length >= 2) return normalizeRetailerDisplay(cleaned);
   }
 
@@ -789,6 +820,7 @@ function extractEta(subject, text, status) {
 function isJunkTitle(cand) {
   const s = String(cand || "").trim();
   if (s.length < 4) return true;
+  if (/^\d{5,}$/.test(s)) return true;
   if (/^[-_=*~•.\s]+$/.test(s)) return true;
   if (/^<?https?:\/\//i.test(s)) return true;
   if (/^[£$€]\s?\d+(?:,\d{3})*(?:[.,]\d+)?$/.test(s)) return true;
@@ -854,7 +886,8 @@ function sanitizeProductImageUrl(src, alt, w, h) {
   if (ALT_REJECT_TOKENS.some((t) => altLow.includes(t))) return null;
   const wDim = parseDim(w);
   const hDim = parseDim(h);
-  if (wDim.isPct || hDim.isPct) return null;
+  const isKnownProductImg = /thcdn\.com|\/productimg\/|\/products\/|\/images\/(?:small|medium)\//i.test(low);
+  if ((wDim.isPct && !isKnownProductImg) || hDim.isPct) return null;
   if ((wDim.px !== null && (wDim.px <= 28 || wDim.px >= 450)) || (hDim.px !== null && hDim.px <= 28)) {
     return null;
   }
@@ -866,9 +899,9 @@ function sanitizeProductImageUrl(src, alt, w, h) {
 
 function tokenizeHtmlLight(rawHtml) {
   const cleaned = String(rawHtml || "")
-    .slice(0, 65536)
     .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(style|script|head|noscript|title)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+    .replace(/<(style|script|head|noscript|title)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .slice(0, 131072);
   const tokens = [];
   const tagRe = /<([^>]+)>|([^<]+)/g;
   let m;
@@ -878,7 +911,7 @@ function tokenizeHtmlLight(rawHtml) {
     if (s) tokens.push(["text", s]);
     buf = "";
   };
-  while ((m = tagRe.exec(cleaned)) !== null && tokens.length < 400) {
+  while ((m = tagRe.exec(cleaned)) !== null && tokens.length < 700) {
     if (m[2] !== undefined) {
       buf += m[2];
       continue;
@@ -1265,7 +1298,10 @@ function extractTitle(retailer, subject, text, orderNumber, items) {
     }
   }
 
-  const subjClean = sanitizePrivacy(subject).replace(/^(?:re|fwd):\s*/i, "").trim();
+  const subjClean = sanitizePrivacy(subject)
+    .replace(/^(?:re|fwd):\s*/i, "")
+    .replace(/^(?:order update for|your receipt for|receipt for|purchase confirmation for)\s+/i, "")
+    .trim();
   if (subjClean && !isJunkTitle(subjClean) && subjClean.length >= 6) return subjClean.slice(0, 140);
   if (orderNumber) return `${retailer} order #${orderNumber}`;
   return `${retailer} parcel`;
@@ -1327,7 +1363,7 @@ export function parseOrderEmail({
   const bodyHead3k = searchText.slice(0, 3000);
   if (NOISE_BODY_PATTERNS.some((pat) => pat.test(bodyHead3k))) return null;
 
-  const { status, confidence } = detectStatus(subjectClean, text);
+  const { status, confidence } = detectStatus(subjectClean, text, fromDomain);
   if (!status || confidence < 3) return null;
 
   const allLinks = [...htmlLinks, ...plainLinks, ...extractPlainLinks(searchText)];

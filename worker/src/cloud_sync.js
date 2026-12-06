@@ -10,6 +10,7 @@ const SEEN_RETENTION_DAYS = 90;
 const _accountLastSyncMs = new Map();
 
 const CARRIER_NAMES = new Set(Object.values(CARRIER_DOMAINS));
+const SEPARATE_ITEM_MARKETPLACES = new Set(["vinted", "depop", "ebay", "etsy"]);
 const GENERIC_3PL_NAMES = new Set([
   "frosts group",
   "green fulfilment",
@@ -55,6 +56,13 @@ function normRetailer(name) {
 
 function normToken(val) {
   return val ? String(val).toLowerCase().replace(/[^a-z0-9]/g, "") : "";
+}
+
+function normMarketplaceItemTitle(title) {
+  const cleaned = String(title || "")
+    .replace(/^(?:order update for|your receipt for|receipt for|purchase confirmation for)\s+/i, "")
+    .trim();
+  return normToken(cleaned);
 }
 
 function isEvriBusinessRef(trk) {
@@ -313,6 +321,8 @@ async function mergeEventsIntoGroups(existingRows, events) {
       }
     }
     if (matches.length === 0 && normRet && !isGenericRetailer(ev.retailer)) {
+      const isMarketplace = SEPARATE_ITEM_MARKETPLACES.has(normRet);
+      const evMarketTitle = isMarketplace ? normMarketplaceItemTitle(ev.title) : "";
       for (let i = groups.length - 1; i >= 0; i -= 1) {
         const g = groups[i];
         if (normRetailer(g.retailer) !== normRet) continue;
@@ -320,6 +330,10 @@ async function mergeEventsIntoGroups(existingRows, events) {
         const gTrk = normToken(g.tracking_number);
         if (normTrk && gTrk && normTrk !== gTrk) continue;
         const gOrd = normToken(g.order_number);
+        if (isMarketplace && (!normOrd || !gOrd)) {
+          const gMarketTitle = normMarketplaceItemTitle(g.title);
+          if (!evMarketTitle || !gMarketTitle || evMarketTitle !== gMarketTitle) continue;
+        }
         if (!normOrd || !gOrd || sameOrderSuffix(normOrd, gOrd)) {
           addMatch(g);
           break;
@@ -394,11 +408,17 @@ async function mergeEventsIntoGroups(existingRows, events) {
     const evDate = ev.event_dt.toISOString().slice(0, 10);
     const evIso = ev.event_dt.toISOString().replace(/\.\d{3}Z$/, "Z");
     if (!target) {
-      const canonical = normOrd
-        ? `ord:${normRet}:${normOrd}`
-        : normTrk.length >= 8
-          ? `trk:${normTrk}`
-          : `msg:${ev.thread_id || ev.message_id}`;
+      let canonical;
+      if (normOrd) {
+        canonical = `ord:${normRet}:${normOrd}`;
+      } else if (normTrk.length >= 8) {
+        canonical = `trk:${normTrk}`;
+      } else if (SEPARATE_ITEM_MARKETPLACES.has(normRet)) {
+        const itemKey = normMarketplaceItemTitle(ev.title);
+        canonical = itemKey.length >= 4 ? `item:${normRet}:${itemKey}` : `msg:${ev.message_id}`;
+      } else {
+        canonical = `msg:${ev.thread_id || ev.message_id}`;
+      }
       const orderId = await sha256Hex24(`${ev.account}|${canonical}`);
       const existingSameId = groups.find((g) => g.id === orderId);
       if (existingSameId) {
