@@ -115,7 +115,43 @@ function betterTitle(current, candidate) {
 function mergeItems(existing, incoming, preferIncomingPrices = false) {
   const byKey = new Map();
   const orderedKeys = [];
-  for (const src of [...(existing || []), ...(incoming || [])]) {
+  const addItem = (src) => {
+    const name = String(src.name || "").trim();
+    const nameKey = normToken(name);
+    const varKey = normToken(src.variant);
+    if (!name || !nameKey) return;
+    const key = varKey ? `${nameKey}|${varKey}` : nameKey;
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        name: name.slice(0, 140),
+        qty: parseInt(src.qty || 1, 10) || 1,
+        variant: src.variant || null,
+        price: src.price || null,
+        image_url: src.image_url || null,
+      });
+      orderedKeys.push(key);
+    } else {
+      const cur = byKey.get(key);
+      if (!cur.image_url && src.image_url) cur.image_url = src.image_url;
+      if (!cur.variant && src.variant) cur.variant = src.variant;
+      if (src.price && !isZeroAmount(src.price) && (!cur.price || isZeroAmount(cur.price))) cur.price = src.price;
+      if ((parseInt(src.qty || 1, 10) || 1) > cur.qty) cur.qty = parseInt(src.qty || 1, 10) || 1;
+    }
+  };
+
+  for (const src of existing || []) {
+    if (!src || typeof src !== "object") continue;
+    if (orderedKeys.length >= 12) break;
+    addItem(src);
+  }
+
+  const existingHasPriced = orderedKeys.some((k) => {
+    const p = byKey.get(k).price;
+    return p && !isZeroAmount(p);
+  });
+  const incomingHasPriced = (incoming || []).some((it) => it && it.price && !isZeroAmount(it.price));
+
+  for (const src of incoming || []) {
     if (!src || typeof src !== "object") continue;
     const name = String(src.name || "").trim();
     const nameKey = normToken(name);
@@ -127,7 +163,23 @@ function mergeItems(existing, incoming, preferIncomingPrices = false) {
     const key = varKey ? `${nameKey}|${varKey}` : nameKey;
 
     let targetKey = byKey.has(key) ? key : null;
-    if (!targetKey && !varKey) {
+    let skipAppend = false;
+
+    if (!targetKey) {
+      const sameNameKeys = orderedKeys.filter((k) => normToken(byKey.get(k).name) === nameKey);
+      if (!varKey) {
+        if (sameNameKeys.length === 1) {
+          targetKey = sameNameKeys[0];
+        } else if (sameNameKeys.length > 1) {
+          skipAppend = true;
+        }
+      } else {
+        const unvariantedSame = sameNameKeys.filter((k) => !normToken(byKey.get(k).variant));
+        if (unvariantedSame.length === 1) targetKey = unvariantedSame[0];
+      }
+    }
+
+    if (!targetKey && !skipAppend && !varKey) {
       const baseMatches = orderedKeys.filter((k) => {
         const item = byKey.get(k);
         if (normToken(item.variant)) return false;
@@ -138,7 +190,11 @@ function mergeItems(existing, incoming, preferIncomingPrices = false) {
       if (baseMatches.length === 1) targetKey = baseMatches[0];
     }
 
+    if (skipAppend) continue;
+
     if (!targetKey) {
+      if (!preferIncomingPrices && existingHasPriced && !incomingHasPriced) continue;
+      if (orderedKeys.length >= 12) break;
       byKey.set(key, {
         name: name.slice(0, 140),
         qty: parseInt(src.qty || 1, 10) || 1,
@@ -157,7 +213,6 @@ function mergeItems(existing, incoming, preferIncomingPrices = false) {
       }
       if ((parseInt(src.qty || 1, 10) || 1) > cur.qty) cur.qty = parseInt(src.qty || 1, 10) || 1;
     }
-    if (orderedKeys.length >= 12) break;
   }
   return orderedKeys.map((k) => byKey.get(k));
 }

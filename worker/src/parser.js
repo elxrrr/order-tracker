@@ -811,10 +811,13 @@ function extractAllPrices(rawLine) {
   return out;
 }
 
+const STANDALONE_DISCOUNT_LABEL_RE = /^(?:you(?:'|’)?re\s+saving|you\s+saved?|savings?|discount|was|rrp|original\s+price|worth|previously)\s*:?$/i;
+const IGNORED_VARIANT_TOKEN_RE = /^(?:\d[\d,]*\s*(?:pts|points?)\b|\d{6,}$|\d+\s+items?$|product\s+code\s*:|sku\s*:|item\s+(?:code|no\.?|number)\s*:|shipping\s*:|delivery\s*:|refunded\b|cryptocurrency\b|contact\s+us\b|thank\s+you\b|©)/i;
+
 function isOrderSummaryBoundary(rawTok) {
   const trimmed = String(rawTok || "").trim();
-  if (!trimmed || trimmed.length > 60) return false;
-  return /^(?:order\s+sub-?total|sub-?total|order\s+total|grand\s+total|total\s+paid|amount\s+paid|payment\s+method|payment\s+details|shipping\s+address|billing\s+address|delivery\s+address|order\s+summary|application\s+details)\b/i.test(
+  if (!trimmed || trimmed.length > 72) return false;
+  return /^(?:original\s+sub-?total|order\s+sub-?total|sub-?total|order\s+total|grand\s+total|total\s+paid|amount\s+paid|total\s+saving|total\s+discount|payment\s+method|payment\s+details|shipping\s+address|billing\s+address|delivery\s+address|shipping\s+method|shipping\s*[:£$€]|shipping$|delivery\s*[:£$€]|delivery$|order\s+summary|application\s+details|contact\s+us\b|thank\s+you\s+for\s+shopping\b|terms\s+and\s+conditions\b|all\s+rights\s+reserved\b|refunded$|cryptocurrency$|©)/i.test(
     trimmed,
   );
 }
@@ -835,7 +838,7 @@ function extractTotal(text) {
 
   const tier1 = Array.from(
     scan.matchAll(
-      /\b(?:order\s+total|grand\s+total|total\s+paid|amount\s+paid|total\s+charged|total\s+to\s+pay|total\s+cost|you\s+paid|payment\s+total|total\s+amount)(?:\s*\([^)\n]{1,32}\))?[ \t]*[:\-]?[ \t]*(?:\r?\n[ \t]*)?(?:GBP|EUR|USD)?[ \t]*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/gi,
+      /\b(?:order\s+total|grand\s+total|total\s+paid|amount\s+paid|total\s+charged|total\s+to\s+pay|total\s+cost|you\s+paid|payment\s+total|total\s+amount)(?:\s*\([^)\n]{1,32}\))?[ \t]*[:\-]?(?:[ \t]*\r?\n[ \t]*){0,2}[ \t]*(?:GBP|EUR|USD)?[ \t]*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/gi,
     ),
   );
   const t1 = pickLastNonZero(tier1);
@@ -843,7 +846,7 @@ function extractTotal(text) {
 
   const tier2 = Array.from(
     scan.matchAll(
-      /(?:^|[\n\r])[ \t]*total(?:\s*\((?!\s*(?:saving|discount|tax|vat|shipping|delivery|points?|items?))[^)\n]{1,28}\))?[ \t]*[:\-]?[ \t]*(?:\r?\n[ \t]*)?(?:GBP|EUR|USD)?[ \t]*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/gi,
+      /(?:^|[\n\r])[ \t]*total(?:\s*\((?!\s*(?:saving|discount|tax|vat|shipping|delivery|points?|items?))[^)\n]{1,28}\))?[ \t]*[:\-]?(?:[ \t]*\r?\n[ \t]*){0,2}[ \t]*(?:GBP|EUR|USD)?[ \t]*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/gi,
     ),
   );
   const t2 = pickLastNonZero(tier2);
@@ -893,7 +896,9 @@ function isJunkTitle(cand) {
   ) {
     return true;
   }
-  if (/^(?:order\s+(?:confirmation|number)|bundle item \d+)\b/.test(low)) return true;
+  if (/^(?:contact\s+us|terms\s+and\s+conditions|privacy\s+policy|order\s+(?:confirmation|number|summary)|bundle\s+item\s+\d+|thank\s+you\s+for\s+shopping|refunded|original\s+subtotal|subtotal|shipping|delivery)\b/i.test(low)) {
+    return true;
+  }
   return false;
 }
 
@@ -1208,7 +1213,7 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
         if (nt[0] === "img") break;
         const nLow = nt[1].toLowerCase();
         if (ITEM_UPSELL_STOPS.some((st) => nLow.includes(st))) break;
-        if (items.length > 0 && isOrderSummaryBoundary(nt[1])) break;
+        if (windowTexts.length > 0 && isOrderSummaryBoundary(nt[1])) break;
         windowTexts.push(nt[1]);
         j += 1;
       }
@@ -1236,17 +1241,27 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
       const explicitPrices = [];
       const candidatePrices = [];
       let qtyVal = null;
+      let skipNextPrice = false;
       for (const rawT of windowTexts) {
-        if (isIgnoredItemToken(rawT)) continue;
+        if (isIgnoredItemToken(rawT)) {
+          skipNextPrice = false;
+          continue;
+        }
         const cleaned = sanitizePrivacy(rawT);
         if (!cleaned || ["£", "$", "€", "/"].includes(cleaned)) continue;
         const cLow = cleaned.toLowerCase();
+        if (STANDALONE_DISCOUNT_LABEL_RE.test(cleaned)) {
+          skipNextPrice = true;
+          continue;
+        }
         if (/^(?:total|now|paid|sale|price|item\s+total|line\s+total|item\s+subtotal|subtotal)\s*:/.test(cLow)) {
+          skipNextPrice = false;
           explicitPrices.push(...extractAllPrices(cleaned));
           continue;
         }
         const qFound = extractQty(cleaned);
         if (qFound !== null) {
+          skipNextPrice = false;
           qtyVal = qtyVal || qFound;
           const strippedQ = cleaned.replace(/\s*[×x]\s*\d+\b.*$/, "").trim();
           if (strippedQ && !/^(?:qty|quantity|amount|stück)\b/i.test(cleaned) && nameParts.length === 0) {
@@ -1255,11 +1270,16 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
           continue;
         }
         if (/^(?:size|colour|color)\s*:/i.test(cleaned)) {
+          skipNextPrice = false;
           variants.push(cleaned);
           continue;
         }
         const linePrices = extractAllPrices(cleaned);
         if (linePrices.length > 0 || PRICE_RE.test(cleaned)) {
+          if (skipNextPrice) {
+            skipNextPrice = false;
+            continue;
+          }
           if (DISCOUNT_PRICE_RE.test(cleaned)) {
             if (
               (/\bnow\b/i.test(cleaned) || linePrices.length >= 2) &&
@@ -1275,6 +1295,7 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
             continue;
           }
         }
+        skipNextPrice = false;
         if (nameParts.length === 0) {
           nameParts.push(cleaned);
         } else if (
@@ -1283,10 +1304,17 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
           variants.length === 0 &&
           explicitPrices.length === 0 &&
           candidatePrices.length === 0 &&
-          cleaned.length > 6
+          cleaned.length > 6 &&
+          !IGNORED_VARIANT_TOKEN_RE.test(cleaned)
         ) {
           nameParts.push(cleaned);
-        } else if (variants.length < 2 && cleaned.length <= 40 && !isJunkTitle(cleaned)) {
+        } else if (
+          variants.length < 2 &&
+          cleaned.length <= 40 &&
+          !isJunkTitle(cleaned) &&
+          !IGNORED_VARIANT_TOKEN_RE.test(cleaned) &&
+          !isOrderSummaryBoundary(cleaned)
+        ) {
           variants.push(cleaned);
         }
       }
