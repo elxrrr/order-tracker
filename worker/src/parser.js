@@ -286,7 +286,7 @@ export function htmlToTextAndLinks(rawHtml) {
   let cleaned = String(rawHtml)
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<(style|script|head|noscript|title)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .slice(0, 131072);
+    .slice(0, 262144);
 
   const links = [];
   const anchorRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi;
@@ -782,15 +782,73 @@ function extractRetailer(displayName, fromDomain, subject, text, carrier) {
   return "Store";
 }
 
-function extractTotal(text) {
-  const head = String(text || "").slice(0, 2500);
-  for (const pat of [
-    /\b(?:order\s+total|total\s+paid|total)\s*[:\-]?\s*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/i,
-    /\b([£$€]\d+(?:,\d{3})*\.\d{2})\b/,
-  ]) {
-    const m = head.match(pat);
-    if (m) return m[1].replace(/\s+/g, "");
+function parseAmountNumber(val) {
+  const m = String(val || "").match(/(\d+(?:,\d{3})*(?:\.\d{2})?)/);
+  if (!m) return null;
+  const n = Number(m[1].replace(/,/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+function isZeroAmount(val) {
+  const n = parseAmountNumber(val);
+  return n === null || n === 0;
+}
+
+const PRICE_GLOBAL_RE = new RegExp(PRICE_RE.source, "gi");
+const DISCOUNT_PRICE_RE = /(?:^|[\s(])[-−–]\s*[£$€]|\b(?:save|saved|saving|savings|you\s+save|discount|off|was|rrp|worth|points?|value|free\s+delivery|free\s+shipping)\b/i;
+
+function extractAllPrices(rawLine) {
+  const s = String(rawLine || "");
+  const out = [];
+  let m;
+  PRICE_GLOBAL_RE.lastIndex = 0;
+  while ((m = PRICE_GLOBAL_RE.exec(s)) !== null) {
+    const before = s.slice(Math.max(0, m.index - 2), m.index);
+    if (/[-−–]\s*$/.test(before)) continue;
+    const norm = normalizePrice(m[0]);
+    if (norm) out.push(norm);
   }
+  return out;
+}
+
+function isOrderSummaryBoundary(rawTok) {
+  const trimmed = String(rawTok || "").trim();
+  if (!trimmed || trimmed.length > 60) return false;
+  return /^(?:order\s+sub-?total|sub-?total|order\s+total|grand\s+total|total\s+paid|amount\s+paid|payment\s+method|payment\s+details|shipping\s+address|billing\s+address|delivery\s+address|order\s+summary|application\s+details)\b/i.test(
+    trimmed,
+  );
+}
+
+function extractTotal(text) {
+  let scan = String(text || "").slice(0, 24000);
+  const footerMatch = scan.match(/\b(?:you may also like|recommended for you|no longer want to receive|unsubscribe)\b/i);
+  if (footerMatch && footerMatch.index > 1200) {
+    scan = scan.slice(0, footerMatch.index);
+  }
+
+  const pickLastNonZero = (matches) => {
+    const vals = matches
+      .map((m) => m[1].replace(/\s+/g, ""))
+      .filter((v) => !isZeroAmount(v));
+    return vals.length > 0 ? vals[vals.length - 1] : null;
+  };
+
+  const tier1 = Array.from(
+    scan.matchAll(
+      /\b(?:order\s+total|grand\s+total|total\s+paid|amount\s+paid|total\s+charged|total\s+to\s+pay|total\s+cost|you\s+paid|payment\s+total|total\s+amount)(?:\s*\([^)\n]{1,32}\))?[ \t]*[:\-]?[ \t]*(?:\r?\n[ \t]*)?(?:GBP|EUR|USD)?[ \t]*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/gi,
+    ),
+  );
+  const t1 = pickLastNonZero(tier1);
+  if (t1) return t1;
+
+  const tier2 = Array.from(
+    scan.matchAll(
+      /(?:^|[\n\r])[ \t]*total(?:\s*\((?!\s*(?:saving|discount|tax|vat|shipping|delivery|points?|items?))[^)\n]{1,28}\))?[ \t]*[:\-]?[ \t]*(?:\r?\n[ \t]*)?(?:GBP|EUR|USD)?[ \t]*([£$€]\s?\d+(?:,\d{3})*(?:\.\d{2})?)/gi,
+    ),
+  );
+  const t2 = pickLastNonZero(tier2);
+  if (t2) return t2;
+
   return null;
 }
 
@@ -901,7 +959,7 @@ function tokenizeHtmlLight(rawHtml) {
   const cleaned = String(rawHtml || "")
     .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<(style|script|head|noscript|title)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .slice(0, 131072);
+    .slice(0, 262144);
   const tokens = [];
   const tagRe = /<([^>]+)>|([^<]+)/g;
   let m;
@@ -911,7 +969,7 @@ function tokenizeHtmlLight(rawHtml) {
     if (s) tokens.push(["text", s]);
     buf = "";
   };
-  while ((m = tagRe.exec(cleaned)) !== null && tokens.length < 700) {
+  while ((m = tagRe.exec(cleaned)) !== null && tokens.length < 2500) {
     if (m[2] !== undefined) {
       buf += m[2];
       continue;
@@ -1128,7 +1186,7 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
       if (tok[0] === "text") {
         const tLow = tok[1].toLowerCase();
         if (ITEM_UPSELL_STOPS.some((st) => tLow.includes(st))) break;
-        if (items.length > 0 && ITEM_SUMMARY_STOPS.some((st) => tLow.includes(st))) break;
+        if (items.length > 0 && isOrderSummaryBoundary(tok[1])) break;
         idx += 1;
         continue;
       }
@@ -1145,12 +1203,12 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
 
       const windowTexts = [];
       let j = idx + 1;
-      while (j < tokens.length && windowTexts.length < 7) {
+      while (j < tokens.length && windowTexts.length < 12) {
         const nt = tokens[j];
         if (nt[0] === "img") break;
         const nLow = nt[1].toLowerCase();
         if (ITEM_UPSELL_STOPS.some((st) => nLow.includes(st))) break;
-        if (items.length > 0 && ITEM_SUMMARY_STOPS.some((st) => nLow.includes(st))) break;
+        if (items.length > 0 && isOrderSummaryBoundary(nt[1])) break;
         windowTexts.push(nt[1]);
         j += 1;
       }
@@ -1175,15 +1233,16 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
 
       const nameParts = [];
       const variants = [];
-      let priceVal = null;
+      const explicitPrices = [];
+      const candidatePrices = [];
       let qtyVal = null;
       for (const rawT of windowTexts) {
         if (isIgnoredItemToken(rawT)) continue;
         const cleaned = sanitizePrivacy(rawT);
         if (!cleaned || ["£", "$", "€", "/"].includes(cleaned)) continue;
         const cLow = cleaned.toLowerCase();
-        if (cLow.startsWith("total:") || cLow.startsWith("price:")) {
-          priceVal = priceVal || normalizePrice(cleaned);
+        if (/^(?:total|now|paid|sale|price|item\s+total|line\s+total|item\s+subtotal|subtotal)\s*:/.test(cLow)) {
+          explicitPrices.push(...extractAllPrices(cleaned));
           continue;
         }
         const qFound = extractQty(cleaned);
@@ -1199,19 +1258,45 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
           variants.push(cleaned);
           continue;
         }
-        const pFound = normalizePrice(cleaned);
-        if (pFound && cleaned.length <= 22) {
-          priceVal = priceVal || pFound;
-          continue;
+        const linePrices = extractAllPrices(cleaned);
+        if (linePrices.length > 0 || PRICE_RE.test(cleaned)) {
+          if (DISCOUNT_PRICE_RE.test(cleaned)) {
+            if (
+              (/\bnow\b/i.test(cleaned) || linePrices.length >= 2) &&
+              !/\b(?:save|saving|savings|discount|off|points?)\b/i.test(cleaned) &&
+              linePrices.length > 0
+            ) {
+              candidatePrices.push(linePrices[linePrices.length - 1]);
+            }
+            continue;
+          }
+          if (linePrices.length > 0 && cleaned.length <= 28) {
+            candidatePrices.push(...linePrices);
+            continue;
+          }
         }
         if (nameParts.length === 0) {
           nameParts.push(cleaned);
-        } else if (nameParts.length === 1 && nameParts[0].length <= 28 && variants.length === 0 && !priceVal && cleaned.length > 6) {
+        } else if (
+          nameParts.length === 1 &&
+          nameParts[0].length <= 28 &&
+          variants.length === 0 &&
+          explicitPrices.length === 0 &&
+          candidatePrices.length === 0 &&
+          cleaned.length > 6
+        ) {
           nameParts.push(cleaned);
         } else if (variants.length < 2 && cleaned.length <= 40 && !isJunkTitle(cleaned)) {
           variants.push(cleaned);
         }
       }
+
+      const priceVal =
+        [...explicitPrices].reverse().find((p) => !isZeroAmount(p)) ||
+        [...candidatePrices].reverse().find((p) => !isZeroAmount(p)) ||
+        explicitPrices[explicitPrices.length - 1] ||
+        candidatePrices[candidatePrices.length - 1] ||
+        null;
 
       let itemName =
         nameParts.length === 2 && nameParts[0] !== nameParts[1] ? `${nameParts[0]} — ${nameParts[1]}` : nameParts[0] || "";
@@ -1241,8 +1326,10 @@ export function extractItemsAndImages(htmlBody, text, fromDomain) {
   const deduped = [];
   const seenNames = new Set();
   for (const it of items) {
-    const key = String(it.name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (!key || seenNames.has(key)) continue;
+    const nameKey = String(it.name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const varKey = String(it.variant || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const key = varKey ? `${nameKey}|${varKey}` : nameKey;
+    if (!nameKey || seenNames.has(key)) continue;
     seenNames.add(key);
     deduped.push({
       name: String(it.name).slice(0, 140),

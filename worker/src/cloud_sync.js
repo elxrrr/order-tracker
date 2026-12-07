@@ -58,6 +58,13 @@ function normToken(val) {
   return val ? String(val).toLowerCase().replace(/[^a-z0-9]/g, "") : "";
 }
 
+function isZeroAmount(amt) {
+  const m = String(amt || "").match(/(\d+(?:,\d{3})*(?:\.\d{2})?)/);
+  if (!m) return true;
+  const n = Number(m[1].replace(/,/g, ""));
+  return !Number.isFinite(n) || n === 0;
+}
+
 function normMarketplaceItemTitle(title) {
   const cleaned = String(title || "")
     .replace(/^(?:order update for|your receipt for|receipt for|purchase confirmation for)\s+/i, "")
@@ -105,15 +112,33 @@ function betterTitle(current, candidate) {
   return candidate.length > current.length && current.length < 25 ? candidate : current;
 }
 
-function mergeItems(existing, incoming) {
+function mergeItems(existing, incoming, preferIncomingPrices = false) {
   const byKey = new Map();
   const orderedKeys = [];
   for (const src of [...(existing || []), ...(incoming || [])]) {
     if (!src || typeof src !== "object") continue;
     const name = String(src.name || "").trim();
-    const key = normToken(name);
-    if (!name || !key) continue;
-    if (!byKey.has(key)) {
+    const nameKey = normToken(name);
+    const varKey = normToken(src.variant);
+    if (!name || !nameKey) continue;
+
+    const sepIdx = name.indexOf(" — ");
+    const baseNameKey = sepIdx !== -1 ? normToken(name.slice(0, sepIdx)) : nameKey;
+    const key = varKey ? `${nameKey}|${varKey}` : nameKey;
+
+    let targetKey = byKey.has(key) ? key : null;
+    if (!targetKey && !varKey) {
+      const baseMatches = orderedKeys.filter((k) => {
+        const item = byKey.get(k);
+        if (normToken(item.variant)) return false;
+        const itemSep = item.name.indexOf(" — ");
+        const itemBaseKey = itemSep !== -1 ? normToken(item.name.slice(0, itemSep)) : normToken(item.name);
+        return itemBaseKey === baseNameKey && (sepIdx !== -1) !== (itemSep !== -1);
+      });
+      if (baseMatches.length === 1) targetKey = baseMatches[0];
+    }
+
+    if (!targetKey) {
       byKey.set(key, {
         name: name.slice(0, 140),
         qty: parseInt(src.qty || 1, 10) || 1,
@@ -123,10 +148,13 @@ function mergeItems(existing, incoming) {
       });
       orderedKeys.push(key);
     } else {
-      const cur = byKey.get(key);
+      const cur = byKey.get(targetKey);
       if (!cur.image_url && src.image_url) cur.image_url = src.image_url;
       if (!cur.variant && src.variant) cur.variant = src.variant;
-      if (!cur.price && src.price) cur.price = src.price;
+      if (!cur.variant && name.includes(" — ") && !cur.name.includes(" — ")) cur.name = name.slice(0, 140);
+      if (src.price && !isZeroAmount(src.price) && (!cur.price || isZeroAmount(cur.price) || preferIncomingPrices)) {
+        cur.price = src.price;
+      }
       if ((parseInt(src.qty || 1, 10) || 1) > cur.qty) cur.qty = parseInt(src.qty || 1, 10) || 1;
     }
     if (orderedKeys.length >= 12) break;
@@ -286,7 +314,9 @@ function absorbGroup(primary, secondary) {
       ? secondary.tracking_url
       : preferTrackingUrl(primary.tracking_url, secondary.tracking_url, primary.tracking_number);
   }
-  if (!primary.total_amount && secondary.total_amount) primary.total_amount = secondary.total_amount;
+  if ((!primary.total_amount || isZeroAmount(primary.total_amount)) && secondary.total_amount && !isZeroAmount(secondary.total_amount)) {
+    primary.total_amount = secondary.total_amount;
+  }
   if (secondary.order_date < primary.order_date) primary.order_date = secondary.order_date;
   if (secondary._lastDt >= primary._lastDt) {
     primary._lastDt = secondary._lastDt;
@@ -461,7 +491,7 @@ async function mergeEventsIntoGroups(existingRows, events) {
       target.retailer = ev.retailer;
     }
     if (!target.order_number && ev.order_number) target.order_number = ev.order_number;
-    target._items = mergeItems(target._items, ev.items);
+    target._items = mergeItems(target._items, ev.items, ev.status === "ordered");
     if (!target.image_url) {
       target.image_url = ev.image_url || target._items.find((it) => it.image_url)?.image_url || null;
     }
@@ -484,7 +514,13 @@ async function mergeEventsIntoGroups(existingRows, events) {
     if (ev.estimated_delivery && target.status !== "delivered") {
       target.estimated_delivery = ev.estimated_delivery;
     }
-    if (ev.total_amount && !target.total_amount) target.total_amount = ev.total_amount;
+    if (
+      ev.total_amount &&
+      !isZeroAmount(ev.total_amount) &&
+      (!target.total_amount || isZeroAmount(target.total_amount) || ev.status === "ordered")
+    ) {
+      target.total_amount = ev.total_amount;
+    }
     if (evDate < target.order_date) target.order_date = evDate;
     if (ev.event_dt >= target._lastDt) {
       target._lastDt = ev.event_dt;
