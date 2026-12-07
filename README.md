@@ -5,7 +5,7 @@
 <h1 align="center">Order Tracker</h1>
 
 <p align="center">
-  Private, iOS-native parcel &amp; order tracker powered entirely by <strong>Cloudflare Workers + D1 + Zero Trust Access</strong>, syncing directly from Gmail and iCloud Mail over IMAPS using encrypted app passwords with <strong>zero ongoing cost</strong>.
+  Private, Apple-native parcel &amp; order tracker for **macOS &amp; iOS Safari**, powered entirely by <strong>Cloudflare Workers + D1 + Zero Trust Access</strong>, syncing directly from Gmail and iCloud Mail over IMAPS using encrypted app passwords with <strong>zero ongoing cost</strong>.
 </p>
 
 ---
@@ -45,8 +45,8 @@ Order Tracker runs **100% on Cloudflare** (zero local computer, server, or Cron 
 
 ## Features
 
-- **iOS-Native Liquid Glass UI** — Floating blurred bottom tab bar, large collapsing navigation header, bottom-sheet detail modals with swipe-to-dismiss, and automatic/manual **Auto · Light · Dark** theme switching.
-- **PWA + Mobile Safari Ready** — Works seamlessly both installed via **Add to Home Screen** (`black-translucent` safe-area layout) and inside Safari tabs.
+- **Apple-Native macOS Desktop & iOS UI** — Automatically adapts between a **macOS Safari split-view** (translucent Liquid Glass sidebar with Views & Inboxes, multi-column card grid, sticky header/search bar, `/` search shortcut, and centered sheets on viewports ≥ 900px) and an **iOS-native PWA layout** (floating blurred tab bar, collapsing header, and swipe-to-dismiss sheets on iPhone/iPad), with **Auto · Light · Dark** theme switching.
+- **PWA + Safari Ready** — Works seamlessly both installed via **Share → Add to Home Screen** on iOS (`black-translucent` safe-area layout) or **File → Add to Dock** in macOS Safari, and directly in Safari tabs.
 - **Smart Lifecycle Merging** — Combines retailer confirmations, 3PL warehouse notices, and carrier tracking updates (Royal Mail, Evri, DPD, DHL, Amazon Shipping, Yodel/InPost, Relay, UPS, FedEx, Parcelforce, USPS) into one clean timeline card.
 - **Items & Product Thumbnails** — Extracts line items, quantities, variants, prices, and HTTPS product thumbnails while filtering tracking pixels, VAT/subtotal noise, and promo banners.
 - **Direct Carrier Deep Links** — Passes tracking numbers directly to the carrier tracking portal wherever supported, while preserving authenticated tokenized links (e.g. `dpd.co.uk/d/...`, `ryml.me/?...`, Relay).
@@ -115,7 +115,7 @@ Example `IMAP_ACCOUNTS_JSON` payload:
 
 1. In **Cloudflare Zero Trust → Access → Applications**, create a **Self-hosted** application covering your Worker domain (`*.workers.dev`).
 2. Add an **Allow** policy with Email = `you@icloud.com` (One-Time PIN).
-3. Open your Worker URL in **Safari on iPhone**, sign in with your One-Time PIN, and optionally tap **Share → Add to Home Screen** for standalone PWA mode.
+3. Open your Worker URL in **Safari on Mac or iPhone**, sign in with your One-Time PIN, and optionally install it via **File → Add to Dock** (macOS) or **Share → Add to Home Screen** (iOS).
 
 ---
 
@@ -123,7 +123,7 @@ Example `IMAP_ACCOUNTS_JSON` payload:
 
 - [`worker/schema.sql`](worker/schema.sql) — D1 SQLite schema (`orders`, `seen_emails`, `sync_runs`, `daily_quota`).
 - [`worker/wrangler.example.jsonc`](worker/wrangler.example.jsonc) — Cloudflare Workers & D1 configuration template.
-- [`worker/src/index.js`](worker/src/index.js) — HTTP API, Cloudflare Access validation, rate/quota guards, and self-contained iOS Liquid Glass web UI.
+- [`worker/src/index.js`](worker/src/index.js) — HTTP API, Cloudflare Access validation, rate/quota guards, and self-contained Apple HIG (macOS desktop + iOS) Liquid Glass web UI.
 - [`worker/src/cloud_sync.js`](worker/src/cloud_sync.js) — Incremental IMAPS sync orchestrator and D1 order lifecycle merger.
 - [`worker/src/imap.js`](worker/src/imap.js) — Pure JS IMAPS client (`cloudflare:sockets` on port `993`) and lightweight MIME decoder.
 - [`worker/src/parser.js`](worker/src/parser.js) — Deterministic order/carrier email parser, tracking URL normalizer, and privacy sanitizer.

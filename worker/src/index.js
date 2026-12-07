@@ -619,14 +619,20 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
         var saved = localStorage.getItem("order_tracker_theme");
         if (saved === "auto" || saved === "light" || saved === "dark") mode = saved;
       } catch (e) {}
-      document.documentElement.setAttribute("data-theme", mode);
+      var ua = (navigator.userAgent || "").toLowerCase();
+      var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "").toLowerCase();
+      var isAppleMob = /iphone|ipad|ipod/.test(ua) || (plat.indexOf("mac") !== -1 && (navigator.maxTouchPoints || 0) > 1);
+      var r = document.documentElement;
+      r.setAttribute("data-theme", mode);
+      if (isAppleMob) r.setAttribute("data-apple-mobile", "true");
       if (window.navigator && window.navigator.standalone === true) {
-        document.documentElement.classList.add("pwa-standalone");
+        r.classList.add("pwa-standalone");
       }
       var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
       var isDark = mode === "dark" || (mode === "auto" && prefersDark);
+      r.style.colorScheme = isDark ? "dark" : "light";
       var meta = document.getElementById("themeColorMeta");
-      if (meta) meta.setAttribute("content", isDark ? "#000000" : "#f2f2f7");
+      if (meta) meta.setAttribute("content", isDark ? (isAppleMob ? "#000000" : "#1c1c1e") : "#f2f2f7");
     })();
   </script>
   <style>
@@ -1538,6 +1544,320 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
     :root.pwa-standalone .toast {
       top: calc(env(safe-area-inset-top, 0px) + 22px);
     }
+    .desktop-sidebar {
+      display: none;
+    }
+    @media (hover: hover) {
+      .card:hover {
+        border-color: var(--glass-border);
+      }
+    }
+    @media (min-width: 900px) {
+      :root, :root[data-theme="light"] {
+        --sidebar-bg: rgba(246, 246, 250, 0.84);
+      }
+      :root[data-theme="dark"] {
+        --bg: #141414;
+        --surface: #1c1c1e;
+        --surface-elev: #2c2c2e;
+        --sidebar-bg: rgba(28, 28, 30, 0.78);
+        --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.36);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root[data-theme="auto"] {
+          --bg: #141414;
+          --surface: #1c1c1e;
+          --surface-elev: #2c2c2e;
+          --sidebar-bg: rgba(28, 28, 30, 0.78);
+          --shadow-card: 0 2px 12px rgba(0, 0, 0, 0.36);
+        }
+      }
+      .navbar,
+      .tabbar-wrap,
+      .chips {
+        display: none !important;
+      }
+      .app-shell {
+        display: grid;
+        grid-template-columns: 248px minmax(0, 1fr);
+        min-height: 100vh;
+      }
+      .desktop-sidebar {
+        display: flex;
+        flex-direction: column;
+        position: sticky;
+        top: 0;
+        height: 100vh;
+        padding: 18px 12px 14px;
+        background: var(--sidebar-bg);
+        backdrop-filter: saturate(180%) blur(28px);
+        -webkit-backdrop-filter: saturate(180%) blur(28px);
+        border-right: 0.5px solid var(--sep);
+        overflow-y: auto;
+        z-index: 20;
+      }
+      .sidebar-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 4px 8px 16px;
+      }
+      .sidebar-logo {
+        width: 30px;
+        height: 30px;
+        border-radius: 8px;
+        background: linear-gradient(135deg, var(--blue), #5856d6);
+        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        box-shadow: 0 2px 8px rgba(0, 122, 255, 0.28);
+      }
+      .sidebar-logo svg {
+        width: 17px;
+        height: 17px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .sidebar-title {
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: -0.015em;
+        line-height: 1.2;
+      }
+      .sidebar-sub {
+        font-size: 11px;
+        color: var(--label-2);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 174px;
+      }
+      .sidebar-section-label {
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--label-3);
+        padding: 12px 10px 6px;
+      }
+      .sidebar-nav {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .side-nav-item {
+        appearance: none;
+        width: 100%;
+        border: 0;
+        background: transparent;
+        color: var(--label);
+        font: inherit;
+        font-size: 13.5px;
+        font-weight: 500;
+        padding: 7px 10px;
+        border-radius: 9px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        cursor: pointer;
+        text-align: left;
+        transition: background-color 0.14s ease, color 0.14s ease;
+      }
+      .side-nav-item:hover {
+        background: var(--fill);
+      }
+      .side-nav-item.active {
+        background: var(--blue-soft);
+        color: var(--blue);
+        font-weight: 600;
+      }
+      .side-nav-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+      .side-nav-left span:last-child {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .side-nav-left svg {
+        width: 16px;
+        height: 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.9;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex-shrink: 0;
+        opacity: 0.88;
+      }
+      .side-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        margin: 0 4px;
+      }
+      .side-badge {
+        min-width: 20px;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 999px;
+        background: var(--blue);
+        color: #ffffff;
+        font-size: 11px;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .side-badge.muted {
+        background: var(--fill);
+        color: var(--label-2);
+        font-weight: 600;
+      }
+      .sidebar-footer {
+        margin-top: auto;
+        padding-top: 14px;
+        border-top: 0.5px solid var(--sep);
+        display: flex;
+        gap: 8px;
+      }
+      .sidebar-action-btn {
+        flex: 1;
+        min-height: 34px;
+        padding: 0 10px;
+        border-radius: 9px;
+        background: var(--fill);
+        color: var(--label);
+        font-size: 12.5px;
+        font-weight: 600;
+        gap: 6px;
+      }
+      .sidebar-action-btn:hover {
+        background: var(--fill-2);
+      }
+      .sidebar-action-btn svg {
+        width: 14px;
+        height: 14px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex-shrink: 0;
+      }
+      .sidebar-action-btn.spinning svg {
+        animation: spin 0.75s linear infinite;
+      }
+      main.shell {
+        width: 100%;
+        max-width: 1320px;
+        margin: 0 auto;
+        padding: 20px 28px 44px;
+      }
+      .main-header-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        position: sticky;
+        top: 0;
+        z-index: 15;
+        padding: 12px 0 16px;
+        margin: -12px 0 18px;
+        border-bottom: 0.5px solid var(--sep);
+        background: var(--bg);
+      }
+      @supports (background: color-mix(in srgb, red 50%, transparent)) {
+        .main-header-row {
+          background: color-mix(in srgb, var(--bg) 84%, transparent);
+          backdrop-filter: saturate(180%) blur(20px);
+          -webkit-backdrop-filter: saturate(180%) blur(20px);
+        }
+      }
+      .large-header {
+        margin-bottom: 0;
+      }
+      .large-title {
+        font-size: 28px;
+      }
+      .search-box {
+        width: 340px;
+        max-width: 100%;
+        margin-bottom: 0;
+        flex-shrink: 0;
+      }
+      .search-input {
+        height: 34px;
+        border-radius: 10px;
+        font-size: 13.5px;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+        gap: 14px;
+        align-items: stretch;
+      }
+      .cards .empty {
+        grid-column: 1 / -1;
+      }
+      .card {
+        display: flex;
+        flex-direction: column;
+        border-radius: 16px;
+        padding: 16px;
+      }
+      .card:active {
+        transform: none;
+      }
+      .card .actions {
+        margin-top: auto;
+        padding-top: 6px;
+      }
+      .sheet {
+        top: 50%;
+        bottom: auto;
+        left: 50%;
+        right: auto;
+        width: min(540px, calc(100vw - 48px));
+        max-height: min(82vh, 720px);
+        margin: 0;
+        border-radius: 18px;
+        border: 0.5px solid var(--glass-border);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
+        transform: translate(-50%, -47%) scale(0.97);
+        opacity: 0;
+        pointer-events: none;
+        transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+      }
+      .sheet.open {
+        transform: translate(-50%, -50%) scale(1);
+        opacity: 1;
+        pointer-events: auto;
+      }
+      .grabber {
+        display: none;
+      }
+      .sheet-chrome {
+        padding: 14px 20px;
+      }
+      .sheet-scroll {
+        padding: 16px 20px 22px;
+      }
+      .toast {
+        top: 18px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -1557,34 +1877,89 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
     </div>
   </header>
 
-  <main class="shell">
-    <div class="large-header">
-      <h1 id="largeTitle" class="large-title">Orders</h1>
-      <div id="syncMeta" class="subtitle">Loading...</div>
-    </div>
-
-    <div class="search-box">
-      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>
-      <input id="searchInput" class="search-input" type="search" placeholder="Search retailer, item, order #, tracking">
-      <button id="clearSearchBtn" class="clear-btn" type="button" aria-label="Clear search">&times;</button>
-    </div>
-
-    <div class="chips" id="accountChips">
-      <button class="chip active" data-account="all" type="button">All</button>
-    </div>
-
-    <div id="offlineBanner" class="banner">Offline mode — showing cached orders from your last visit.</div>
-
-    <div id="olderBar" class="inset-row">
-      <div>
-        <div id="olderLabel">Show 2-6 months ago</div>
-        <div id="olderSub" class="inset-sub">Past tab defaults to the last 2 months</div>
+  <div class="app-shell">
+    <aside id="desktopSidebar" class="desktop-sidebar" aria-label="Sidebar navigation">
+      <div class="sidebar-brand">
+        <span class="sidebar-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
+        </span>
+        <div>
+          <div class="sidebar-title">Order Tracker</div>
+          <div class="sidebar-sub" id="syncMetaSide">Cloudflare + IMAP</div>
+        </div>
       </div>
-      <button id="olderToggle" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="Show 2 to 6 months ago"></button>
-    </div>
 
-    <div id="cards" class="cards"></div>
-  </main>
+      <div class="sidebar-section-label">Views</div>
+      <div class="sidebar-nav" role="tablist" aria-label="Order views">
+        <button class="side-nav-item active" data-view="open" type="button">
+          <span class="side-nav-left">
+            <svg viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path><path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path></svg>
+            <span>Open</span>
+          </span>
+          <span id="cntOpenSide" class="side-badge">0</span>
+        </button>
+        <button class="side-nav-item" data-view="past" type="button">
+          <span class="side-nav-left">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="m8.5 12.5 2.4 2.4 4.8-5.2"></path></svg>
+            <span>Past</span>
+          </span>
+          <span id="cntPastSide" class="side-badge muted">0</span>
+        </button>
+        <button class="side-nav-item" data-view="archived" type="button">
+          <span class="side-nav-left">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"></rect><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"></path><path d="M10 12h4"></path></svg>
+            <span>Archived</span>
+          </span>
+          <span id="cntArchivedSide" class="side-badge muted">0</span>
+        </button>
+      </div>
+
+      <div class="sidebar-section-label">Inboxes</div>
+      <div id="sidebarAccounts" class="sidebar-nav" aria-label="Email inboxes"></div>
+
+      <div class="sidebar-footer">
+        <button id="refreshBtnSide" class="btn sidebar-action-btn" type="button" aria-label="Refresh orders">
+          <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+          <span>Sync Mail</span>
+        </button>
+        <button id="appearanceBtnSide" class="btn sidebar-action-btn" type="button" aria-label="Appearance and sync info">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 3a9 9 0 0 0 0 18V3z" fill="currentColor" stroke="none"></path></svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="shell">
+      <div class="main-header-row">
+        <div class="large-header">
+          <h1 id="largeTitle" class="large-title">Orders</h1>
+          <div id="syncMeta" class="subtitle">Loading...</div>
+        </div>
+
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="20" y1="20" x2="16.2" y2="16.2"></line></svg>
+          <input id="searchInput" class="search-input" type="search" placeholder="Search retailer, item, order #, tracking">
+          <button id="clearSearchBtn" class="clear-btn" type="button" aria-label="Clear search">&times;</button>
+        </div>
+      </div>
+
+      <div class="chips" id="accountChips">
+        <button class="chip active" data-account="all" type="button">All</button>
+      </div>
+
+      <div id="offlineBanner" class="banner">Offline mode — showing cached orders from your last visit.</div>
+
+      <div id="olderBar" class="inset-row">
+        <div>
+          <div id="olderLabel">Show 2-6 months ago</div>
+          <div id="olderSub" class="inset-sub">Past tab defaults to the last 2 months</div>
+        </div>
+        <button id="olderToggle" class="ios-switch" type="button" role="switch" aria-checked="false" aria-label="Show 2 to 6 months ago"></button>
+      </div>
+
+      <div id="cards" class="cards"></div>
+    </main>
+  </div>
 
   <nav class="tabbar-wrap" aria-label="Primary tabs">
     <div id="tabbar" class="tabbar" role="tablist">
@@ -1707,35 +2082,67 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       }
 
       var accountChipsEl = document.getElementById("accountChips");
+      var sidebarAccountsEl = document.getElementById("sidebarAccounts");
       function renderAccountChips(orders) {
-        if (!accountChipsEl) return;
         if (Array.isArray(orders)) {
           orders.forEach(function (o) {
             if (o && o.account) getAccountInfo(o.account);
           });
         }
-        while (accountChipsEl.firstChild) accountChipsEl.removeChild(accountChipsEl.firstChild);
+        if (accountChipsEl) {
+          while (accountChipsEl.firstChild) accountChipsEl.removeChild(accountChipsEl.firstChild);
 
-        var allBtn = document.createElement("button");
-        allBtn.className = "chip" + (state.account === "all" ? " active" : "");
-        allBtn.setAttribute("data-account", "all");
-        allBtn.type = "button";
-        allBtn.textContent = "All";
-        accountChipsEl.appendChild(allBtn);
+          var allBtn = document.createElement("button");
+          allBtn.className = "chip" + (state.account === "all" ? " active" : "");
+          allBtn.setAttribute("data-account", "all");
+          allBtn.type = "button";
+          allBtn.textContent = "All";
+          accountChipsEl.appendChild(allBtn);
 
-        Object.keys(ACCOUNT_MAP).forEach(function (key) {
-          var info = ACCOUNT_MAP[key];
-          var btn = document.createElement("button");
-          btn.className = "chip" + (state.account === info.email ? " active" : "");
-          btn.setAttribute("data-account", info.email);
-          btn.type = "button";
-          var dot = document.createElement("span");
-          dot.className = "dot";
-          dot.style.background = info.color;
-          btn.appendChild(dot);
-          btn.appendChild(document.createTextNode(info.label));
-          accountChipsEl.appendChild(btn);
-        });
+          Object.keys(ACCOUNT_MAP).forEach(function (key) {
+            var info = ACCOUNT_MAP[key];
+            var btn = document.createElement("button");
+            btn.className = "chip" + (state.account === info.email ? " active" : "");
+            btn.setAttribute("data-account", info.email);
+            btn.type = "button";
+            var dot = document.createElement("span");
+            dot.className = "dot";
+            dot.style.background = info.color;
+            btn.appendChild(dot);
+            btn.appendChild(document.createTextNode(info.label));
+            accountChipsEl.appendChild(btn);
+          });
+        }
+        if (sidebarAccountsEl) {
+          while (sidebarAccountsEl.firstChild) sidebarAccountsEl.removeChild(sidebarAccountsEl.firstChild);
+
+          var allSide = document.createElement("button");
+          allSide.className = "side-nav-item" + (state.account === "all" ? " active" : "");
+          allSide.setAttribute("data-account", "all");
+          allSide.type = "button";
+          var allLeft = el("span", "side-nav-left");
+          var allDot = el("span", "side-dot");
+          allDot.style.background = "var(--blue)";
+          allLeft.appendChild(allDot);
+          allLeft.appendChild(el("span", null, "All Inboxes"));
+          allSide.appendChild(allLeft);
+          sidebarAccountsEl.appendChild(allSide);
+
+          Object.keys(ACCOUNT_MAP).forEach(function (key) {
+            var info = ACCOUNT_MAP[key];
+            var sideBtn = document.createElement("button");
+            sideBtn.className = "side-nav-item" + (state.account === info.email ? " active" : "");
+            sideBtn.setAttribute("data-account", info.email);
+            sideBtn.type = "button";
+            var left = el("span", "side-nav-left");
+            var dot = el("span", "side-dot");
+            dot.style.background = info.color;
+            left.appendChild(dot);
+            left.appendChild(el("span", null, info.label));
+            sideBtn.appendChild(left);
+            sidebarAccountsEl.appendChild(sideBtn);
+          });
+        }
       }
 
       var AVATAR_PALETTES = [
@@ -1760,6 +2167,8 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       var searchInputEl = document.getElementById("searchInput");
       var clearSearchBtnEl = document.getElementById("clearSearchBtn");
       var refreshBtnEl = document.getElementById("refreshBtn");
+      var refreshBtnSideEl = document.getElementById("refreshBtnSide");
+      var syncMetaSideEl = document.getElementById("syncMetaSide");
       var sheetBackdropEl = document.getElementById("sheetBackdrop");
       var detailSheetEl = document.getElementById("detailSheet");
       var detailTitleEl = document.getElementById("detailTitle");
@@ -1889,19 +2298,23 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       function applyTheme(mode, announce) {
         if (mode !== "auto" && mode !== "light" && mode !== "dark") mode = "auto";
         state.theme = mode;
+        var ua = (navigator.userAgent || "").toLowerCase();
+        var plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "").toLowerCase();
+        var isAppleMob = /iphone|ipad|ipod/.test(ua) || (plat.indexOf("mac") !== -1 && (navigator.maxTouchPoints || 0) > 1);
         document.documentElement.setAttribute("data-theme", mode);
         try {
           localStorage.setItem(THEME_KEY, mode);
         } catch (e) {}
         var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
         var isDark = mode === "dark" || (mode === "auto" && prefersDark);
+        document.documentElement.style.colorScheme = isDark ? "dark" : "light";
         var meta = document.getElementById("themeColorMeta");
-        if (meta) meta.setAttribute("content", isDark ? "#000000" : "#f2f2f7");
+        if (meta) meta.setAttribute("content", isDark ? (isAppleMob ? "#000000" : "#1c1c1e") : "#f2f2f7");
         document.querySelectorAll("[data-theme-choice]").forEach(function (btn) {
           btn.classList.toggle("active", btn.getAttribute("data-theme-choice") === mode);
         });
         if (announce) {
-          var label = mode === "auto" ? "Auto (iPhone)" : mode === "dark" ? "Dark" : "Light";
+          var label = mode === "auto" ? "Auto (System)" : mode === "dark" ? "Dark" : "Light";
           showToast("Appearance: " + label);
         }
       }
@@ -2286,7 +2699,15 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
         var cntOpenEl = document.getElementById("cntOpen");
         cntOpenEl.textContent = String(counts.open || 0);
         cntOpenEl.classList.toggle("show", (counts.open || 0) > 0);
-        syncMetaEl.textContent = formatSyncTime(data.last_sync && data.last_sync.synced_at);
+        var cntOpenSideEl = document.getElementById("cntOpenSide");
+        if (cntOpenSideEl) cntOpenSideEl.textContent = String(counts.open || 0);
+        var cntPastSideEl = document.getElementById("cntPastSide");
+        if (cntPastSideEl) cntPastSideEl.textContent = String((state.includeOlder ? counts.past_6m : counts.past_2m) || 0);
+        var cntArchivedSideEl = document.getElementById("cntArchivedSide");
+        if (cntArchivedSideEl) cntArchivedSideEl.textContent = String(counts.archived || 0);
+        var syncStr = formatSyncTime(data.last_sync && data.last_sync.synced_at);
+        syncMetaEl.textContent = syncStr;
+        if (syncMetaSideEl) syncMetaSideEl.textContent = syncStr;
 
         var olderExtra = Math.max(0, (counts.past_6m || 0) - (counts.past_2m || 0));
         olderBarEl.classList.toggle("show", state.view === "past");
@@ -2317,6 +2738,11 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
         });
       }
 
+      function setRefreshSpinning(active) {
+        if (refreshBtnEl) refreshBtnEl.classList.toggle("spinning", Boolean(active));
+        if (refreshBtnSideEl) refreshBtnSideEl.classList.toggle("spinning", Boolean(active));
+      }
+
       async function loadOrders() {
         var canUseDefaultCache = state.account === "all" && !state.q && !state.includeOlder;
         if (canUseDefaultCache) {
@@ -2331,7 +2757,7 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
           } catch (e) {}
         }
 
-        refreshBtnEl.classList.add("spinning");
+        setRefreshSpinning(true);
         var qs = new URLSearchParams({
           view: state.view,
           account: state.account,
@@ -2373,27 +2799,54 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
           } catch (e) {}
           syncMetaEl.textContent = "Connection error";
         } finally {
-          refreshBtnEl.classList.remove("spinning");
+          setRefreshSpinning(false);
         }
+      }
+
+      function switchView(nextView) {
+        if (!nextView) return;
+        state.view = nextView;
+        document.querySelectorAll(".tab-btn").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-view") === nextView);
+        });
+        document.querySelectorAll(".side-nav-item[data-view]").forEach(function (b) {
+          b.classList.toggle("active", b.getAttribute("data-view") === nextView);
+        });
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        loadOrders();
       }
 
       document.querySelectorAll(".tab-btn").forEach(function (btn) {
         btn.addEventListener("click", function () {
-          document.querySelectorAll(".tab-btn").forEach(function (b) { b.classList.remove("active"); });
-          btn.classList.add("active");
-          state.view = btn.getAttribute("data-view");
-          window.scrollTo({ top: 0, behavior: "smooth" });
-          loadOrders();
+          switchView(btn.getAttribute("data-view"));
         });
       });
+
+      document.querySelectorAll(".side-nav-item[data-view]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          switchView(btn.getAttribute("data-view"));
+        });
+      });
+
+      function selectAccount(accountVal) {
+        state.account = accountVal || "all";
+        renderAccountChips(state.data && state.data.orders);
+        loadOrders();
+      }
 
       if (accountChipsEl) {
         accountChipsEl.addEventListener("click", function (e) {
           var chip = e.target && e.target.closest ? e.target.closest(".chip") : null;
           if (!chip) return;
-          state.account = chip.getAttribute("data-account") || "all";
-          renderAccountChips(state.data && state.data.orders);
-          loadOrders();
+          selectAccount(chip.getAttribute("data-account") || "all");
+        });
+      }
+
+      if (sidebarAccountsEl) {
+        sidebarAccountsEl.addEventListener("click", function (e) {
+          var item = e.target && e.target.closest ? e.target.closest(".side-nav-item[data-account]") : null;
+          if (!item) return;
+          selectAccount(item.getAttribute("data-account") || "all");
         });
       }
 
@@ -2402,7 +2855,7 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
         loadOrders();
       });
 
-      refreshBtnEl.addEventListener("click", function () {
+      function handleManualRefresh() {
         if (isSyncingInboxes) {
           showToast("Syncing inboxes\u2026");
           return;
@@ -2414,7 +2867,10 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
         }
         lastManualRefreshAt = now;
         syncInboxesAndReload();
-      });
+      }
+
+      refreshBtnEl.addEventListener("click", handleManualRefresh);
+      if (refreshBtnSideEl) refreshBtnSideEl.addEventListener("click", handleManualRefresh);
 
       var isSyncingInboxes = false;
       async function syncInboxesAndReload() {
@@ -2423,7 +2879,7 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
           ? CONFIGURED_ACCOUNTS
           : [{ email: "", label: "Inbox" }];
         isSyncingInboxes = true;
-        refreshBtnEl.classList.add("spinning");
+        setRefreshSpinning(true);
         showToast("Syncing " + targets.length + " inbox" + (targets.length === 1 ? "" : "es") + "\u2026");
         var totalUpdated = 0;
         var anyConfigured = false;
@@ -2484,7 +2940,7 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
         } finally {
           isSyncingInboxes = false;
           lastManualRefreshAt = Date.now();
-          refreshBtnEl.classList.remove("spinning");
+          setRefreshSpinning(false);
         }
 
         await loadOrders();
@@ -2498,6 +2954,8 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       }
 
       document.getElementById("appearanceBtn").addEventListener("click", openAppearanceSheet);
+      var appearanceBtnSideEl = document.getElementById("appearanceBtnSide");
+      if (appearanceBtnSideEl) appearanceBtnSideEl.addEventListener("click", openAppearanceSheet);
       document.getElementById("detailClose").addEventListener("click", closeSheets);
       document.getElementById("appearanceClose").addEventListener("click", closeSheets);
       sheetBackdropEl.addEventListener("click", closeSheets);
@@ -2516,7 +2974,19 @@ export const APP_HTML_TEMPLATE = `<!doctype html>
       });
 
       document.addEventListener("keydown", function (e) {
-        if (e.key === "Escape") closeSheets();
+        if (e.key === "Escape") {
+          closeSheets();
+          return;
+        }
+        if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          var tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+          var sheetOpen = detailSheetEl.classList.contains("open") || appearanceSheetEl.classList.contains("open");
+          if (!sheetOpen && tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+            e.preventDefault();
+            searchInputEl.focus();
+            searchInputEl.select();
+          }
+        }
       });
 
       document.querySelectorAll("[data-theme-choice]").forEach(function (btn) {
