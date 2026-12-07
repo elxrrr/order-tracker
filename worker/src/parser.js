@@ -812,7 +812,7 @@ function extractAllPrices(rawLine) {
 }
 
 const STANDALONE_DISCOUNT_LABEL_RE = /^(?:you(?:'|’)?re\s+saving|you\s+saved?|savings?|discount|was|rrp|original\s+price|worth|previously)\s*:?$/i;
-const IGNORED_VARIANT_TOKEN_RE = /^(?:\d[\d,]*\s*(?:pts|points?)\b|\d{6,}$|\d+\s+items?$|product\s+code\s*:|sku\s*:|item\s+(?:code|no\.?|number)\s*:|shipping\s*:|delivery\s*:|refunded\b|cryptocurrency\b|contact\s+us\b|thank\s+you\b|©)/i;
+const IGNORED_VARIANT_TOKEN_RE = /^(?:\d[\d,]*\s*(?:pts|points?)\b|\d{6,}$|\d+\s+items?$|product\s+code\s*:|sku\s*:|item\s+(?:code|no\.?|number)\s*:|shipping\s*:|delivery\s*:|refunded\b|cryptocurrency\b|contact\s+us\b|thank\s+you\b|©|(?:product|item|order|bundle|multibuy|member|offer|promo(?:tion)?)\s+savings?\b|(?:order\s+)?discount(?:\s*\([^)]*\))?(?:\s*[:\-].*)?$|advantage\s+card\b|special\s+offer\b|you(?:'|’)?re\s+saving\b|you\s+saved?\b|savings?\b)/i;
 
 function isOrderSummaryBoundary(rawTok) {
   const trimmed = String(rawTok || "").trim();

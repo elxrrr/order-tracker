@@ -112,28 +112,52 @@ function betterTitle(current, candidate) {
   return candidate.length > current.length && current.length < 25 ? candidate : current;
 }
 
+const JUNK_VARIANT_PART_RE = /^(?:(?:product|item|order|bundle|multibuy|member|offer|promo(?:tion)?)\s+savings?\b|(?:order\s+)?discount(?:\s*\([^)]*\))?(?:\s*[:\-].*)?$|sub-?total$|advantage\s+card\b|special\s+offer\b|you(?:'|’)?re\s+saving\b|you\s+saved?\b|savings?\b)/i;
+
+function cleanVariant(variant) {
+  if (!variant) return null;
+  const parts = String(variant)
+    .split(/\s*·\s*/)
+    .map((p) => p.trim())
+    .filter((p) => p && !JUNK_VARIANT_PART_RE.test(p));
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 function mergeItems(existing, incoming, preferIncomingPrices = false) {
   const byKey = new Map();
   const orderedKeys = [];
   const addItem = (src) => {
     const name = String(src.name || "").trim();
     const nameKey = normToken(name);
-    const varKey = normToken(src.variant);
+    const cleanedVariant = cleanVariant(src.variant);
+    const varKey = normToken(cleanedVariant);
     if (!name || !nameKey) return;
     const key = varKey ? `${nameKey}|${varKey}` : nameKey;
-    if (!byKey.has(key)) {
+
+    let targetKey = byKey.has(key) ? key : null;
+    if (!targetKey) {
+      const sameNameKeys = orderedKeys.filter((k) => normToken(byKey.get(k).name) === nameKey);
+      if (!varKey && sameNameKeys.length === 1) {
+        targetKey = sameNameKeys[0];
+      } else if (varKey) {
+        const unvariantedSame = sameNameKeys.filter((k) => !normToken(byKey.get(k).variant));
+        if (unvariantedSame.length === 1) targetKey = unvariantedSame[0];
+      }
+    }
+
+    if (!targetKey) {
       byKey.set(key, {
         name: name.slice(0, 140),
         qty: parseInt(src.qty || 1, 10) || 1,
-        variant: src.variant || null,
+        variant: cleanedVariant,
         price: src.price || null,
         image_url: src.image_url || null,
       });
       orderedKeys.push(key);
     } else {
-      const cur = byKey.get(key);
+      const cur = byKey.get(targetKey);
       if (!cur.image_url && src.image_url) cur.image_url = src.image_url;
-      if (!cur.variant && src.variant) cur.variant = src.variant;
+      if (!cur.variant && cleanedVariant) cur.variant = cleanedVariant;
       if (src.price && !isZeroAmount(src.price) && (!cur.price || isZeroAmount(cur.price))) cur.price = src.price;
       if ((parseInt(src.qty || 1, 10) || 1) > cur.qty) cur.qty = parseInt(src.qty || 1, 10) || 1;
     }
@@ -155,7 +179,8 @@ function mergeItems(existing, incoming, preferIncomingPrices = false) {
     if (!src || typeof src !== "object") continue;
     const name = String(src.name || "").trim();
     const nameKey = normToken(name);
-    const varKey = normToken(src.variant);
+    const cleanedVariant = cleanVariant(src.variant);
+    const varKey = normToken(cleanedVariant);
     if (!name || !nameKey) continue;
 
     const sepIdx = name.indexOf(" — ");
@@ -198,7 +223,7 @@ function mergeItems(existing, incoming, preferIncomingPrices = false) {
       byKey.set(key, {
         name: name.slice(0, 140),
         qty: parseInt(src.qty || 1, 10) || 1,
-        variant: src.variant || null,
+        variant: cleanedVariant,
         price: src.price || null,
         image_url: src.image_url || null,
       });
@@ -206,7 +231,7 @@ function mergeItems(existing, incoming, preferIncomingPrices = false) {
     } else {
       const cur = byKey.get(targetKey);
       if (!cur.image_url && src.image_url) cur.image_url = src.image_url;
-      if (!cur.variant && src.variant) cur.variant = src.variant;
+      if (!cur.variant && cleanedVariant) cur.variant = cleanedVariant;
       if (!cur.variant && name.includes(" — ") && !cur.name.includes(" — ")) cur.name = name.slice(0, 140);
       if (src.price && !isZeroAmount(src.price) && (!cur.price || isZeroAmount(cur.price) || preferIncomingPrices)) {
         cur.price = src.price;
